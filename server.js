@@ -153,92 +153,6 @@ function serveAudioFile(filePath, req, res) {
   }
 }
 
-async function downloadViaLoader(videoId) {
-  // Use loader.to which directly provides high-speed CDN MP3 streams
-  const hosts = ['https://loader.to'];
-  const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
-
-  for (const host of hosts) {
-    try {
-      console.log(`[AudioCache] Attempting cloud MP3 resolver via ${host} for ${videoId}...`);
-      const initRes = await fetch(`${host}/ajax/download.php?format=mp3&url=${encodeURIComponent(ytUrl)}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(10000)
-      });
-      if (!initRes.ok) continue;
-      const data = await initRes.json().catch(() => null);
-      if (!data) continue;
-
-      let progUrl = data.progress_url;
-      if (!progUrl && data.content) {
-        const html = Buffer.from(data.content, 'base64').toString();
-        const matchId = html.match(/id="([^"]+)"/);
-        if (matchId) {
-          const streamId = matchId[1].replace('card-', '').replace('_progress', '');
-          progUrl = `${host}/api/progress?id=${streamId}`;
-        }
-      }
-
-      if (!progUrl) continue;
-      console.log(`[AudioCache] Polling progress via ${progUrl}`);
-
-      // Fast polling: check every 600ms up to 50 times (~30 seconds max)
-      for (let i = 0; i < 50; i++) {
-        await new Promise(r => setTimeout(r, 600));
-        const progRes = await fetch(progUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: AbortSignal.timeout(8000)
-        });
-        if (!progRes.ok) continue;
-        const prog = await progRes.json().catch(() => null);
-        if (!prog) continue;
-
-        const isFinished = (prog.progress === 1000 || prog.text === 'Finished') && prog.download_url;
-        if (isFinished) {
-          const downloadTargetUrl = prog.download_url;
-          // Reject ad-redirect pages (e.g. savenow.to/ajax/ad/ or p.savenow.to html pages)
-          if (downloadTargetUrl.includes('/ajax/ad/') || downloadTargetUrl.includes('//p.savenow.to/')) {
-            console.warn(`[AudioCache] Skipping ad redirect URL: ${downloadTargetUrl}`);
-            continue;
-          }
-
-          console.log(`[AudioCache] Cloud resolver generated MP3 URL for ${videoId}: ${downloadTargetUrl}`);
-          const streamRes = await fetch(downloadTargetUrl, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-            signal: AbortSignal.timeout(45000)
-          });
-          if (!streamRes.ok) continue;
-
-          const contentType = streamRes.headers.get('content-type') || '';
-          if (contentType.includes('text/html')) {
-            console.warn(`[AudioCache] Download URL returned HTML instead of audio: ${contentType}`);
-            continue;
-          }
-
-          const targetFile = path.join(CACHE_DIR, `${videoId}.mp3`);
-          const tempFile = `${targetFile}.tmp-${Date.now()}`;
-          const arrayBuf = await streamRes.arrayBuffer();
-
-          if (arrayBuf && arrayBuf.byteLength > 10000) {
-            fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
-            if (fs.existsSync(targetFile)) {
-              try { fs.unlinkSync(targetFile); } catch (_) {}
-            }
-            fs.renameSync(tempFile, targetFile);
-            console.log(`[AudioCache] Successfully cached MP3 for ${videoId} via cloud resolver (${(arrayBuf.byteLength / 1024 / 1024).toFixed(2)} MB)`);
-            return targetFile;
-          } else {
-            try { if (fs.existsSync(tempFile)) fs.unlinkSync(tempFile); } catch (_) {}
-          }
-        }
-      }
-    } catch (err) {
-      console.warn(`[AudioCache] Cloud resolver error on ${host} for ${videoId}:`, err.message);
-    }
-  }
-  return null;
-}
-
 async function downloadAudioToCache(videoId) {
   for (const ext of ['.mp3', '.m4a', '.mp4', '.webm', '.opus', '.ogg', '.wav']) {
     const p = path.join(CACHE_DIR, `${videoId}${ext}`);
@@ -253,94 +167,157 @@ async function downloadAudioToCache(videoId) {
 
   const downloadPromise = (async () => {
     const bin = await getYtDlp();
+    if (!bin) {
+      throw new Error('Audio processor binary (yt-dlp) is not available.');
+    }
+
     const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    const targetMp3 = path.join(CACHE_DIR, `${videoId}.mp3`);
     const tempPrefix = path.join(CACHE_DIR, `temp_${videoId}_${Date.now()}`);
 
-    const commonArgs = [
-      '--no-check-certificates',
-      '--socket-timeout', '15',
-      '--no-playlist',
-      '--no-progress',
-      '--js-runtimes', `node:${process.execPath}`,
-      '--remote-components', 'ejs:github',
-      '-f', 'ba/b/251/140/18',
-      '-o', `${tempPrefix}.%(ext)s`,
-    ];
+    // Strategy 1: Direct stream resolution using mobile player client + high-speed CDN fetch
+    console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
+    let directStreamUrl = null;
+    try {
+      const getUrlProc = spawnSync(bin, [
+        '--no-check-certificates',
+        '--no-playlist',
+        '--no-warnings',
+        '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5,mediaconnect',
+        '-f', 'ba/b/18',
+        '-g',
+        ytUrl
+      ], { encoding: 'utf8', timeout: 20000 });
 
-    // 1. Try cloud MP3 resolver (loader.to)
-    let files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
-    if (files.length === 0) {
+      const candidate = (getUrlProc.stdout || '')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .find(l => l.startsWith('http://') || l.startsWith('https://'));
+
+      if (candidate) {
+        directStreamUrl = candidate;
+        console.log(`[AudioCache] Direct CDN stream resolved for ${videoId}!`);
+      }
+    } catch (e) {
+      console.warn(`[AudioCache] Direct stream resolution attempt error: ${e.message}`);
+    }
+
+    if (directStreamUrl) {
       try {
-        console.log(`[AudioCache] Attempting cloud MP3 resolver for ${videoId}...`);
-        const cloudFile = await downloadViaLoader(videoId);
-        if (cloudFile && fs.existsSync(cloudFile) && fs.statSync(cloudFile).size > 10000) {
-          return cloudFile;
+        console.log(`[AudioCache] Fetching direct stream bytes for ${videoId}...`);
+        const streamRes = await fetch(directStreamUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(60000),
+        });
+
+        if (streamRes.ok) {
+          const contentType = streamRes.headers.get('content-type') || '';
+          if (!contentType.includes('text/html')) {
+            const tempFile = `${tempPrefix}.raw`;
+            const arrayBuf = await streamRes.arrayBuffer();
+            if (arrayBuf && arrayBuf.byteLength > 10000) {
+              fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
+
+              if (ffmpegBinary) {
+                try {
+                  await runProcess(ffmpegBinary, [
+                    '-y',
+                    '-i', tempFile,
+                    '-vn',
+                    '-acodec', 'libmp3lame',
+                    '-q:a', '2',
+                    targetMp3
+                  ], 30000);
+                  try { fs.unlinkSync(tempFile); } catch (_) {}
+                  if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+                    console.log(`[AudioCache] Cached MP3 for ${videoId} (${(fs.statSync(targetMp3).size / 1024 / 1024).toFixed(2)} MB)`);
+                    return targetMp3;
+                  }
+                } catch (convErr) {
+                  console.warn('[AudioCache] ffmpeg conversion warning, saving raw audio:', convErr.message);
+                }
+              }
+
+              const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
+              fs.renameSync(tempFile, m4aTarget);
+              return m4aTarget;
+            }
+          }
         }
-      } catch (e) {
-        console.warn(`[AudioCache] Cloud resolver failed for ${videoId}:`, e.message);
+      } catch (streamErr) {
+        console.warn(`[AudioCache] Direct stream download failed: ${streamErr.message}`);
       }
     }
 
-    // 2. Fallback: unauthenticated yt-dlp with improved mobile client args
-    files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
-    const strategyErrors = [];
-
-    if (files.length === 0 && bin) {
+    // Strategy 2: yt-dlp file download with Android & TV player clients
+    console.log(`[AudioCache] Running yt-dlp file downloader for ${videoId}...`);
+    try {
+      await runProcess(bin, [
+        '--no-check-certificates',
+        '--socket-timeout', '25',
+        '--no-playlist',
+        '--no-progress',
+        '--no-warnings',
+        '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5,mediaconnect',
+        '-f', 'ba/b/18',
+        '-o', `${tempPrefix}.%(ext)s`,
+        ytUrl
+      ], 45000);
+    } catch (procErr) {
+      console.warn(`[AudioCache] Primary yt-dlp download attempt error: ${procErr.message}`);
       try {
-        console.log(`[AudioCache] Attempting fallback unauthenticated download for ${videoId}...`);
         await runProcess(bin, [
-          ...commonArgs,
-          '--extractor-args', 'youtube:player_client=mweb,ios,android',
-          '--compat-options', 'no-youtube-unavailable-videos',
-          '--no-cookies',
+          '--no-check-certificates',
+          '--no-playlist',
+          '--no-warnings',
+          '--extractor-args', 'youtube:player_client=android',
+          '-f', 'ba/b/18',
+          '-o', `${tempPrefix}.%(ext)s`,
           ytUrl
-        ], 25000);
-      } catch (err) {
-        strategyErrors.push(err.message);
+        ], 35000);
+      } catch (fallbackErr) {
+        console.error(`[AudioCache] Fallback yt-dlp download error: ${fallbackErr.message}`);
       }
     }
 
     // Check if any file was downloaded
-    files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
+    const files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
     if (files.length > 0) {
       const generated = path.join(CACHE_DIR, files[0]);
       const ext = path.extname(generated).toLowerCase();
-      const targetFile = path.join(CACHE_DIR, `${videoId}${ext}`);
-      if (fs.existsSync(targetFile)) {
-        try { fs.unlinkSync(targetFile); } catch (_) {}
-      }
-      fs.renameSync(generated, targetFile);
 
-      // If downloaded format is not MP3 and ffmpeg is available, convert it to clean standard MP3 in background
+      // Convert to clean standard MP3 if ffmpeg is available
       if (ext !== '.mp3' && ffmpegBinary) {
-        const mp3Target = path.join(CACHE_DIR, `${videoId}.mp3`);
         try {
           await runProcess(ffmpegBinary, [
             '-y',
-            '-i', targetFile,
+            '-i', generated,
             '-vn',
             '-acodec', 'libmp3lame',
             '-q:a', '2',
-            mp3Target
+            targetMp3
           ], 30000);
-          if (fs.existsSync(mp3Target) && fs.statSync(mp3Target).size > 10000) {
-            try { fs.unlinkSync(targetFile); } catch (_) {}
-            return mp3Target;
+          try { fs.unlinkSync(generated); } catch (_) {}
+          if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+            console.log(`[AudioCache] Cached MP3 for ${videoId}`);
+            return targetMp3;
           }
         } catch (convErr) {
           console.warn('[AudioCache] Background MP3 conversion failed, serving original format:', convErr.message);
         }
       }
 
+      const targetFile = path.join(CACHE_DIR, `${videoId}${ext}`);
+      if (fs.existsSync(targetFile)) {
+        try { fs.unlinkSync(targetFile); } catch (_) {}
+      }
+      fs.renameSync(generated, targetFile);
       return targetFile;
     }
 
-    const isBotChallenge = strategyErrors.some(e => e.includes('confirm you’re not a bot') || e.includes('Sign in') || e.includes('bot'));
-    throw new Error(
-      isBotChallenge
-        ? 'YouTube bot verification required on cloud host. Please configure cookies or run locally.'
-        : (strategyErrors.length > 0 ? `Audio download failed: ${strategyErrors.join(' | ')}` : 'Audio download failed.')
-    );
+    throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
   })();
 
   activeDownloads.set(videoId, downloadPromise);
@@ -392,10 +369,13 @@ async function resolveYouTubeAudio(videoUrl) {
     if (bin) {
       try {
         const titleProc = spawnSync(bin, [
-          '--print', '%(title)s',
+          '--no-check-certificates',
           '--no-playlist',
+          '--no-warnings',
+          '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5',
+          '--print', '%(title)s',
           `https://www.youtube.com/watch?v=${videoId}`
-        ], { encoding: 'utf8', timeout: 10000 });
+        ], { encoding: 'utf8', timeout: 12000 });
         if (titleProc.stdout && titleProc.stdout.trim()) {
           title = titleProc.stdout.trim();
         }
@@ -469,103 +449,21 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // API: Diagnostics for Full Cloud MP3 Resolver execution
-  if (req.url.startsWith('/api/diag-full-loader')) {
+  // API: Diagnostics for stream resolution on Cloud Host
+  if (req.url.startsWith('/api/diag')) {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const videoId = reqUrl.searchParams.get('id') || 'xvT1jH8B9AM';
-    const start = Date.now();
-    const pollLogs = [];
-    try {
-      const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
-      const initRes = await fetch(`https://loader.to/ajax/download.php?format=mp3&url=${encodeURIComponent(ytUrl)}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(10000)
-      });
-      const data = await initRes.json();
-      const progUrl = data.progress_url;
-      let finalAudioBytes = 0;
-
-      for (let i = 0; i < 35; i++) {
-        await new Promise(r => setTimeout(r, 600));
-        const progRes = await fetch(progUrl, {
-          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-          signal: AbortSignal.timeout(8000)
-        });
-        const prog = await progRes.json().catch(() => null);
-        pollLogs.push({ i, progress: prog?.progress, text: prog?.text, hasUrl: !!prog?.download_url, download_url: prog?.download_url });
-        if (prog && (prog.progress === 1000 || prog.text === 'Finished') && prog.download_url) {
-          const audioRes = await fetch(prog.download_url, {
-            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
-          });
-          const ab = await audioRes.arrayBuffer();
-          finalAudioBytes = ab.byteLength;
-          break;
-        }
-      }
-
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({
-        success: true,
-        finalAudioBytes,
-        pollLogs,
-        timeTakenSec: (Date.now() - start) / 1000
-      }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({
-        success: false,
-        error: err.message,
-        pollLogs,
-        timeTakenSec: (Date.now() - start) / 1000
-      }));
-    }
-  }
-
-  // API: Diagnostics for Cloud MP3 resolver
-  if (req.url.startsWith('/api/diag-loader')) {
-    const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const videoId = reqUrl.searchParams.get('id') || 'lcw4TDMBjZA';
-    try {
-      const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
-      const initRes = await fetch(`https://p.savenow.to/ajax/download.php?format=mp3&url=${encodeURIComponent(ytUrl)}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' },
-        signal: AbortSignal.timeout(10000)
-      });
-      const status = initRes.status;
-      const text = await initRes.text();
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ success: true, status, text: text.slice(0, 300) }));
-    } catch (err) {
-      res.writeHead(500, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ success: false, error: err.message }));
-    }
-  }
-
-  // API: Diagnostics for yt-dlp on Render / Cloud Host
-  if (req.url.startsWith('/api/diag-ytdlp')) {
-    const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const videoId = reqUrl.searchParams.get('id') || 'lcw4TDMBjZA';
-    const useCookies = reqUrl.searchParams.get('cookies') === '1';
-    const client = reqUrl.searchParams.get('client');
+    const client = reqUrl.searchParams.get('client') || 'android,android_music,tvhtml5';
 
     try {
       const bin = await getYtDlp();
-      const hasCookies = fs.existsSync(COOKIES_FILE) && fs.statSync(COOKIES_FILE).size > 10;
-      let safeCookiesFile = null;
-      if (hasCookies) {
-        safeCookiesFile = path.join(CACHE_DIR, 'session_cookies.txt');
-        try { fs.copyFileSync(COOKIES_FILE, safeCookiesFile); } catch (_) { safeCookiesFile = COOKIES_FILE; }
-      }
       const testArgs = [
         '--no-check-certificates',
         '--socket-timeout', '15',
         '--no-playlist',
-        '--no-progress',
-        '--js-runtimes', `node:${process.execPath}`,
-        '--remote-components', 'ejs:github',
-        ...(client ? ['--extractor-args', `youtube:player_client=${client}`] : []),
-        ...(useCookies && hasCookies && safeCookiesFile ? ['--cookies', safeCookiesFile] : ['--no-cookies']),
-        '-f', 'ba/b/251/140/18',
+        '--no-warnings',
+        '--extractor-args', `youtube:player_client=${client}`,
+        '-f', 'ba/b/18',
         '--get-url',
         `https://www.youtube.com/watch?v=${videoId}`,
       ];
@@ -574,21 +472,14 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
         success: true,
-        hasCookies,
         binaryPath: bin,
         client,
-        useCookies,
-        url: resOutput.stdout.trim(),
-        stderr: resOutput.stderr,
+        url: resOutput.stdout.trim().slice(0, 100),
       }));
     } catch (err) {
-      const hasCookies = fs.existsSync(COOKIES_FILE) && fs.statSync(COOKIES_FILE).size > 10;
       res.writeHead(500, { 'Content-Type': 'application/json' });
       return res.end(JSON.stringify({
         success: false,
-        hasCookies,
-        execPath: process.execPath,
-        envPath: process.env.PATH,
         error: err.message,
       }));
     }
@@ -639,14 +530,7 @@ const server = http.createServer(async (req, res) => {
         return serveAudioFile(filePath, req, res);
       } catch (err) {
         const rawErr = err.message || '';
-        const isBotChallenge =
-          rawErr.includes('not a bot') ||
-          rawErr.includes('Sign in') ||
-          rawErr.includes('timed out');
-
-        const cleanMsg = isBotChallenge
-          ? 'YouTube download failed on cloud server. Please try again or run the app locally for best results.'
-          : `Audio stream extraction failed: ${rawErr}`;
+        const cleanMsg = `Download failed: ${rawErr}`;
 
         console.error(`[AudioProxy] Failed to fetch/convert audio for ${videoId}:`, cleanMsg);
         if (!res.headersSent) {
