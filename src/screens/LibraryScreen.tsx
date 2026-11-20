@@ -67,17 +67,6 @@ const LibraryScreen = ({ navigation }: any) => {
   const [youtubeCustomTitle, setYoutubeCustomTitle] = useState('');
   const [isDownloadingYt, setIsDownloadingYt] = useState(false);
   const [ytDownloadError, setYtDownloadError] = useState<string | null>(null);
-  const [isCookiesModalVisible, setIsCookiesModalVisible] = useState(false);
-  const [cookiesInput, setCookiesInput] = useState('');
-  const [isSavingCookies, setIsSavingCookies] = useState(false);
-
-  useEffect(() => {
-    const handleOpenCookies = () => setIsCookiesModalVisible(true);
-    if (typeof window !== 'undefined') {
-      window.addEventListener('open-cookies-modal', handleOpenCookies);
-      return () => window.removeEventListener('open-cookies-modal', handleOpenCookies);
-    }
-  }, []);
 
   const currentDisplayList: Song[] = useMemo(() => {
     if (viewingPlaylistId) {
@@ -202,7 +191,6 @@ const LibraryScreen = ({ navigation }: any) => {
               />
               <Divider />
               <Menu.Item onPress={() => { setMenuVisible(false); setIsYoutubeModalVisible(true); }} title="Download from YouTube" leadingIcon="youtube" />
-              <Menu.Item onPress={() => { setMenuVisible(false); setIsCookiesModalVisible(true); }} title="YouTube Cookies" leadingIcon="cookie" />
               <Menu.Item onPress={() => { setMenuVisible(false); handlePickDocument(); }} title="Import Music" leadingIcon="file-import" />
               <Menu.Item onPress={() => { setMenuVisible(false); navigation.navigate('Settings'); }} title="Settings" leadingIcon="cog" />
             </Menu>
@@ -260,37 +248,6 @@ const LibraryScreen = ({ navigation }: any) => {
 
     // Launch background download task with floating progress notification
     startBackgroundDownload(url, title || undefined);
-  };
-
-  const handleSaveCookies = async () => {
-    if (!cookiesInput.trim() || isSavingCookies) return;
-    setIsSavingCookies(true);
-    try {
-      const bases = YoutubeService.getApiBaseUrls();
-      let saved = false;
-      for (const base of bases) {
-        try {
-          const res = await fetch(`${base}/api/cookies`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cookies: cookiesInput })
-          });
-          if (res.ok) {
-            saved = true;
-            setIsCookiesModalVisible(false);
-            setYtDownloadError(null);
-            setCookiesInput('');
-            break;
-          }
-        } catch (_) {}
-      }
-      if (saved && youtubeUrl.trim()) {
-        // Automatically resume download once cookies are stored
-        handleDownloadYoutube();
-      }
-    } finally {
-      setIsSavingCookies(false);
-    }
   };
 
   const handleBulkDelete = async () => {
@@ -1339,49 +1296,6 @@ const LibraryScreen = ({ navigation }: any) => {
               icon="download"
             >
               Download
-            </Button>
-          </Dialog.Actions>
-        </Dialog>
-
-        {/* YouTube Cookies Modal */}
-        <Dialog
-          visible={isCookiesModalVisible}
-          onDismiss={() => {
-            if (!isSavingCookies) setIsCookiesModalVisible(false);
-          }}
-          style={{ backgroundColor: theme.colors.surface }}
-        >
-          <Dialog.Title style={{ fontWeight: 'bold' }}>Configure YouTube Cookies</Dialog.Title>
-          <Dialog.Content>
-            <Text variant="bodySmall" style={{ color: theme.colors.onSurfaceVariant, marginBottom: 12 }}>
-              Install the "Get cookies.txt LOCALLY" extension in Chrome/Firefox/Edge, export YouTube cookies, and paste the content here to authorize cloud downloads:
-            </Text>
-            <TextInput
-              label="Paste cookies.txt"
-              placeholder="# Netscape HTTP Cookie File&#10;.youtube.com TRUE / FALSE ..."
-              value={cookiesInput}
-              onChangeText={setCookiesInput}
-              mode="outlined"
-              multiline
-              numberOfLines={4}
-              style={{ maxHeight: 130, fontSize: 11 }}
-              disabled={isSavingCookies}
-            />
-          </Dialog.Content>
-          <Dialog.Actions>
-            <Button
-              onPress={() => setIsCookiesModalVisible(false)}
-              disabled={isSavingCookies}
-            >
-              Cancel
-            </Button>
-            <Button
-              onPress={handleSaveCookies}
-              loading={isSavingCookies}
-              disabled={!cookiesInput.trim() || isSavingCookies}
-              mode="contained"
-            >
-              Save Cookies
             </Button>
           </Dialog.Actions>
         </Dialog>

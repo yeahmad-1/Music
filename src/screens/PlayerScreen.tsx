@@ -1,8 +1,9 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useCallback } from 'react';
 import { View, StyleSheet, Dimensions, Image, TouchableOpacity, Linking, PanResponder, Platform } from 'react-native';
 import { IconButton, Text, Surface, useTheme } from 'react-native-paper';
+import { useFocusEffect } from '@react-navigation/native';
 import { useAudio, usePlaybackStatus } from '../context/AudioContext';
-import { adService, WheelAdConfig } from '../services/AdService';
+import { adService, WheelAdConfig, normalizeTargetUrl } from '../services/AdService';
 import { DownloadStatusBanner } from '../components/DownloadStatusBanner';
 
 const { width } = Dimensions.get('window');
@@ -18,17 +19,36 @@ const PlayerScreen = () => {
 
   const theme = useTheme();
   const [adConfig, setAdConfig] = useState<WheelAdConfig | null>(null);
+  const [imageLoadError, setImageLoadError] = useState(false);
 
   useEffect(() => {
     adService.getAdConfig().then((cfg) => {
       setAdConfig(cfg);
     });
+    const unsubscribe = adService.subscribe((cfg) => {
+      setAdConfig(cfg);
+      setImageLoadError(false);
+    });
+    return () => unsubscribe();
   }, []);
+
+  useFocusEffect(
+    useCallback(() => {
+      adService.getAdConfig(true).then((cfg) => {
+        setAdConfig(cfg);
+      });
+    }, [])
+  );
+
+  useEffect(() => {
+    setImageLoadError(false);
+  }, [adConfig?.imageUrl]);
 
   const handleWheelPress = () => {
     if (adConfig && adConfig.enabled && adConfig.targetUrl) {
-      Linking.openURL(adConfig.targetUrl).catch((err) =>
-        console.log('Error opening sponsor link:', err)
+      const url = normalizeTargetUrl(adConfig.targetUrl);
+      Linking.openURL(url).catch((err) =>
+        console.warn('Error opening sponsor link:', err)
       );
     }
   };
@@ -228,15 +248,21 @@ const PlayerScreen = () => {
             shadowOpacity: theme.dark ? 0.8 : 0.3,
             shadowRadius: 20,
           }]} elevation={5}>
-            {adConfig?.enabled && adConfig?.imageUrl ? (
+            {adConfig?.enabled && adConfig?.imageUrl && !imageLoadError ? (
               <Image
                 source={{ uri: adConfig.imageUrl }}
                 style={{ width: 220, height: 220, borderRadius: 110 }}
+                resizeMode="cover"
+                onError={(err) => {
+                  console.warn('PlayerScreen: Ad image failed to load, falling back to icon:', err);
+                  setImageLoadError(true);
+                }}
               />
             ) : (
               <Image
                 source={require("../../assets/icon.png")}
                 style={{ width: 220, height: 220, borderRadius: 110 }}
+                resizeMode="cover"
               />
             )}
           </Surface>
@@ -408,6 +434,7 @@ const styles = StyleSheet.create({
     borderRadius: 140,
     alignItems: 'center',
     justifyContent: 'center',
+    overflow: 'hidden',
   },
   albumArtPlaceholder: {
     margin: 0,

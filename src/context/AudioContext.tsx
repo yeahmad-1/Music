@@ -30,7 +30,6 @@ export interface DownloadTask {
   title: string;
   status: 'downloading' | 'completed' | 'error';
   errorMessage?: string;
-  needsCookies?: boolean;
   startedAt: number;
   song?: Song;
 }
@@ -93,10 +92,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const soundRef = useRef<Audio.Sound | null>(null);
 
   // Use refs to avoid closure stale state in status updates
-  const stateRef = useRef({ repeatMode, isShuffle, currentQueue, playlist, currentSong });
+  const stateRef = useRef({ repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus });
   useEffect(() => {
-    stateRef.current = { repeatMode, isShuffle, currentQueue, playlist, currentSong };
-  }, [repeatMode, isShuffle, currentQueue, playlist, currentSong]);
+    stateRef.current = { repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus };
+  }, [repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus]);
 
   const actionsRef = useRef<any>({});
 
@@ -409,14 +408,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           }, 7000);
         } else {
           const rawMsg = result.message || '';
-          const isBot =
-            rawMsg.toLowerCase().includes('bot') ||
-            rawMsg.toLowerCase().includes('sign in') ||
-            rawMsg.toLowerCase().includes('process timed out') ||
-            rawMsg.toLowerCase().includes('cookies');
-          const friendlyMsg = isBot
-            ? 'YouTube verification required on cloud host (Render). Please tap Cookies to paste fresh cookies, or run the app locally.'
-            : (rawMsg || 'Download failed. Please check the URL.');
+          const friendlyMsg = rawMsg || 'Download failed. Please check the URL and try again.';
           setDownloadTasks(prev =>
             prev.map(t =>
               t.id === taskId
@@ -424,7 +416,6 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                     ...t,
                     status: 'error',
                     errorMessage: friendlyMsg,
-                    needsCookies: isBot,
                   }
                 : t
             )
@@ -432,14 +423,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       } catch (err: any) {
         const rawMsg = err?.message || '';
-        const isBot =
-          rawMsg.toLowerCase().includes('bot') ||
-          rawMsg.toLowerCase().includes('sign in') ||
-          rawMsg.toLowerCase().includes('process timed out') ||
-          rawMsg.toLowerCase().includes('cookies');
-        const friendlyMsg = isBot
-          ? 'YouTube verification required on cloud host (Render). Please tap Cookies to paste fresh cookies, or run the app locally.'
-          : (rawMsg || 'Download failed.');
+        const friendlyMsg = rawMsg || 'Download failed.';
         setDownloadTasks(prev =>
           prev.map(t =>
             t.id === taskId
@@ -447,7 +431,6 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                   ...t,
                   status: 'error',
                   errorMessage: friendlyMsg,
-                  needsCookies: isBot,
                 }
               : t
           )
@@ -472,18 +455,23 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const isHandlingFinishRef = useRef(false);
   const playRequestIdRef = useRef(0);
+  const finishDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const handleSongFinished = () => {
     if (isHandlingFinishRef.current) return;
     isHandlingFinishRef.current = true;
 
+    // Safety: always reset the flag after 5 seconds in case nextSong fails
+    setTimeout(() => {
+      isHandlingFinishRef.current = false;
+    }, 5000);
+
     const { repeatMode } = stateRef.current;
     if (repeatMode === "one") {
-      isHandlingFinishRef.current = false;
       if (Platform.OS === 'web') {
-        webAudioPlayer.replay().catch(() => {});
+        webAudioPlayer.replay().catch(() => { isHandlingFinishRef.current = false; });
       } else {
-        soundRef.current?.replayAsync().catch(() => {});
+        soundRef.current?.replayAsync().catch(() => { isHandlingFinishRef.current = false; });
       }
     } else {
       internalNextSong();
@@ -493,7 +481,10 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const internalNextSong = () => {
     const { isShuffle, currentQueue, playlist, currentSong, repeatMode } = stateRef.current;
     const activeQueue = currentQueue.length > 0 ? currentQueue : playlist;
-    if (activeQueue.length === 0) return;
+    if (activeQueue.length === 0) {
+      isHandlingFinishRef.current = false;
+      return;
+    }
     
     let nextIndex = 0;
     if (isShuffle) {
@@ -507,6 +498,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } else {
           // Reached end of queue in repeatMode "none"
           setIsPlaying(false);
+          isHandlingFinishRef.current = false;
           return;
         }
       }
@@ -518,17 +510,19 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     setPlaybackStatus(status);
     setIsPlaying(status.isPlaying ?? false);
 
-    const isFinished =
-      status.didJustFinish ||
-      (status.isLoaded &&
-        !status.isPlaying &&
-        status.durationMillis &&
-        status.positionMillis &&
-        status.durationMillis > 0 &&
-        status.positionMillis >= status.durationMillis - 400);
+    // Only use didJustFinish for native (Expo AV), never the position check for native
+    // For web, the WebAudioPlayer emits didJustFinish directly on the 'ended' event
+    const isFinished = status.didJustFinish === true;
 
-    if (isFinished) {
-      handleSongFinished();
+    if (isFinished && !isHandlingFinishRef.current) {
+      // Debounce to prevent double-trigger from rapid status updates
+      if (finishDebounceRef.current) clearTimeout(finishDebounceRef.current);
+      finishDebounceRef.current = setTimeout(() => {
+        finishDebounceRef.current = null;
+        if (!isHandlingFinishRef.current) {
+          handleSongFinished();
+        }
+      }, 150);
     }
   };
 
@@ -715,13 +709,77 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const resumeSong = async () => {
     if (Platform.OS === 'web') {
-      await webAudioPlayer.resume();
-      setIsPlaying(true);
+      try {
+        await webAudioPlayer.resume();
+        setIsPlaying(true);
+      } catch (err: any) {
+        console.warn('[AudioContext] Web resume failed, re-setup audio mode:', err?.message);
+        // If resume fails on web, try re-loading at current position
+        if (currentSong) {
+          const status = webAudioPlayer.getStatus();
+          const position = status.positionMillis || 0;
+          try {
+            await webAudioPlayer.loadAndPlay(currentSong.uri, currentSong, position);
+            setIsPlaying(true);
+          } catch (e) {
+            console.error('[AudioContext] Web re-load on resume failed:', e);
+          }
+        }
+      }
       return;
     }
+    
+    // Native: re-setup audio session first (required after backgrounding on iOS)
+    try {
+      await setupAudio();
+    } catch (_) {}
+    
     if (soundRef.current) {
-      await soundRef.current.playAsync().catch(() => {});
-      setIsPlaying(true);
+      try {
+        await soundRef.current.playAsync();
+        setIsPlaying(true);
+      } catch (err: any) {
+        console.warn('[AudioContext] Native resume failed, trying to re-create sound:', err?.message);
+        // If playAsync fails (iOS killed the session), re-create the sound at the saved position
+        if (currentSong) {
+          const savedPosition = playbackStatus?.positionMillis || 0;
+          try {
+            if (soundRef.current) {
+              await soundRef.current.unloadAsync().catch(() => {});
+              soundRef.current = null;
+            }
+            const result = await Audio.Sound.createAsync(
+              { uri: currentSong.uri },
+              { shouldPlay: true, positionMillis: savedPosition, progressUpdateIntervalMillis: 250 },
+              onPlaybackStatusUpdate
+            );
+            if (result.status?.isLoaded) {
+              soundRef.current = result.sound;
+              setSound(result.sound);
+              setIsPlaying(true);
+            }
+          } catch (e) {
+            console.error('[AudioContext] Native re-create sound on resume failed:', e);
+          }
+        }
+      }
+    } else if (currentSong) {
+      // soundRef is null but we have a current song — re-create it
+      const savedPosition = playbackStatus?.positionMillis || 0;
+      try {
+        const result = await Audio.Sound.createAsync(
+          { uri: currentSong.uri },
+          { shouldPlay: true, positionMillis: savedPosition, progressUpdateIntervalMillis: 250 },
+          onPlaybackStatusUpdate
+        );
+        if (result.status?.isLoaded) {
+          soundRef.current = result.sound;
+          setSound(result.sound);
+          setIsPlaying(true);
+        }
+      } catch (e) {
+        console.error('[AudioContext] Re-create sound from null ref failed:', e);
+      }
     }
   };
 

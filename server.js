@@ -53,10 +53,6 @@ try {
 } catch (_) {}
 
 const CACHE_DIR = path.join(__dirname, 'audio_cache');
-const COOKIES_FILE = path.join(__dirname, 'cookies.txt');
-if (process.env.YOUTUBE_COOKIES) {
-  try { fs.writeFileSync(COOKIES_FILE, process.env.YOUTUBE_COOKIES, 'utf8'); } catch (_) {}
-}
 
 if (!fs.existsSync(CACHE_DIR)) {
   try {
@@ -256,13 +252,6 @@ async function downloadAudioToCache(videoId) {
   }
 
   const downloadPromise = (async () => {
-    const hasCookies = fs.existsSync(COOKIES_FILE) && fs.statSync(COOKIES_FILE).size > 10;
-    let safeCookiesFile = null;
-    if (hasCookies) {
-      safeCookiesFile = path.join(CACHE_DIR, 'session_cookies.txt');
-      try { fs.copyFileSync(COOKIES_FILE, safeCookiesFile); } catch (_) { safeCookiesFile = COOKIES_FILE; }
-    }
-
     const bin = await getYtDlp();
     const ytUrl = `https://www.youtube.com/watch?v=${videoId}`;
     const tempPrefix = path.join(CACHE_DIR, `temp_${videoId}_${Date.now()}`);
@@ -278,24 +267,8 @@ async function downloadAudioToCache(videoId) {
       '-o', `${tempPrefix}.%(ext)s`,
     ];
 
-    // 1. If fresh cookies are available, use direct authenticated yt-dlp first (fastest, ~6-11s!)
-    if (hasCookies && safeCookiesFile && bin) {
-      try {
-        console.log(`[AudioCache] Attempting authenticated yt-dlp download for ${videoId}...`);
-        await runProcess(bin, [...commonArgs, '--cookies', safeCookiesFile, ytUrl], 30000);
-        const checkFiles = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
-        if (checkFiles.length > 0) {
-          console.log(`[AudioCache] Authenticated yt-dlp succeeded for ${videoId}!`);
-        }
-      } catch (err) {
-        console.warn(`[AudioCache] Authenticated yt-dlp failed for ${videoId}:`, err.message);
-      }
-    }
-
-    // Check if authenticated yt-dlp downloaded the file
+    // 1. Try cloud MP3 resolver (loader.to)
     let files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
-
-    // 2. If no cookies or yt-dlp didn't succeed, try cloud MP3 resolver
     if (files.length === 0) {
       try {
         console.log(`[AudioCache] Attempting cloud MP3 resolver for ${videoId}...`);
@@ -308,7 +281,7 @@ async function downloadAudioToCache(videoId) {
       }
     }
 
-    // 3. Last fallback: try unauthenticated mobile client
+    // 2. Fallback: unauthenticated yt-dlp with improved mobile client args
     files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
     const strategyErrors = [];
 
@@ -317,7 +290,8 @@ async function downloadAudioToCache(videoId) {
         console.log(`[AudioCache] Attempting fallback unauthenticated download for ${videoId}...`);
         await runProcess(bin, [
           ...commonArgs,
-          '--extractor-args', 'youtube:player_client=mweb,android,web',
+          '--extractor-args', 'youtube:player_client=mweb,ios,android',
+          '--compat-options', 'no-youtube-unavailable-videos',
           '--no-cookies',
           ytUrl
         ], 25000);
@@ -461,39 +435,6 @@ const server = http.createServer(async (req, res) => {
   if (req.url === '/health' || req.url === '/ping') {
     res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('OK');
-  }
-
-  // API: YouTube Cookies Management
-  if (req.url === '/api/cookies') {
-    if (req.method === 'GET') {
-      const exists = fs.existsSync(COOKIES_FILE) && fs.statSync(COOKIES_FILE).size > 10;
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end(JSON.stringify({ hasCookies: exists }));
-    }
-    if (req.method === 'POST') {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
-      req.on('end', () => {
-        try {
-          const parsed = JSON.parse(body);
-          if (parsed.cookies && typeof parsed.cookies === 'string') {
-            fs.writeFileSync(COOKIES_FILE, parsed.cookies.trim(), 'utf8');
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ success: true, message: 'Cookies saved successfully!' }));
-          } else {
-            if (fs.existsSync(COOKIES_FILE)) {
-              try { fs.unlinkSync(COOKIES_FILE); } catch (_) {}
-            }
-            res.writeHead(200, { 'Content-Type': 'application/json' });
-            return res.end(JSON.stringify({ success: true, message: 'Cookies cleared.' }));
-          }
-        } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ error: err.message }));
-        }
-      });
-      return;
-    }
   }
 
   // API: Settings Backup & Persistence
@@ -701,11 +642,10 @@ const server = http.createServer(async (req, res) => {
         const isBotChallenge =
           rawErr.includes('not a bot') ||
           rawErr.includes('Sign in') ||
-          rawErr.includes('timed out') ||
-          rawErr.includes('cookies');
+          rawErr.includes('timed out');
 
         const cleanMsg = isBotChallenge
-          ? 'YouTube Bot Verification: The cloud server (Render) IP is restricted by YouTube. Please configure cookies in the menu or run the app locally.'
+          ? 'YouTube download failed on cloud server. Please try again or run the app locally for best results.'
           : `Audio stream extraction failed: ${rawErr}`;
 
         console.error(`[AudioProxy] Failed to fetch/convert audio for ${videoId}:`, cleanMsg);
