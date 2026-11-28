@@ -224,6 +224,7 @@ async function downloadAudioToCache(videoId) {
     // Strategy 1: Direct stream resolution using mobile player client + high-speed CDN fetch
     console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
     let directStreamUrl = null;
+    let isBotChallenged = false;
     try {
       const getUrlProc = await runProcess(bin, [
         ...baseArgs,
@@ -231,7 +232,7 @@ async function downloadAudioToCache(videoId) {
         '-f', 'ba/140/251/18/b',
         '-g',
         ytUrl
-      ], 15000);
+      ], 12000);
 
       const candidate = (getUrlProc.stdout || '')
         .split(/\r?\n/)
@@ -244,6 +245,9 @@ async function downloadAudioToCache(videoId) {
       }
     } catch (e) {
       console.warn(`[AudioCache] Direct stream resolution attempt error: ${e.message}`);
+      if (e.message && (e.message.includes('not a bot') || e.message.includes('Sign in') || e.message.includes('429'))) {
+        isBotChallenged = true;
+      }
     }
 
     if (directStreamUrl) {
@@ -295,99 +299,110 @@ async function downloadAudioToCache(videoId) {
       }
     }
 
-    // Strategy 2: yt-dlp file download with Android player client
-    console.log(`[AudioCache] Running yt-dlp file downloader (android) for ${videoId}...`);
-    try {
-      await runProcess(bin, [
-        ...baseArgs,
-        '--extractor-args', 'youtube:player_client=android',
-        '-f', 'ba/140/251/18/b',
-        '-o', `${tempPrefix}.%(ext)s`,
-        ytUrl
-      ], 40000);
-    } catch (procErr) {
-      console.warn(`[AudioCache] Primary yt-dlp android download error: ${procErr.message}`);
+    if (!isBotChallenged) {
+      // Strategy 2: yt-dlp file download with Android player client
+      console.log(`[AudioCache] Running yt-dlp file downloader (android) for ${videoId}...`);
+      try {
+        await runProcess(bin, [
+          ...baseArgs,
+          '--extractor-args', 'youtube:player_client=android',
+          '-f', 'ba/140/251/18/b',
+          '-o', `${tempPrefix}.%(ext)s`,
+          ytUrl
+        ], 30000);
+      } catch (procErr) {
+        console.warn(`[AudioCache] Primary yt-dlp android download error: ${procErr.message}`);
+        if (procErr.message && (procErr.message.includes('not a bot') || procErr.message.includes('Sign in'))) {
+          isBotChallenged = true;
+        }
+      }
+
+      let result = await finalizeDownloadedFile(tempPrefix);
+      if (result) return result;
+
+      if (!isBotChallenged) {
+        // Strategy 3: yt-dlp file download with web client fallback
+        console.log(`[AudioCache] Running yt-dlp fallback (web) for ${videoId}...`);
+        try {
+          await runProcess(bin, [
+            ...baseArgs,
+            '--extractor-args', 'youtube:player_client=web',
+            '-f', 'ba/140/251/18/b',
+            '-o', `${tempPrefix}.%(ext)s`,
+            ytUrl
+          ], 20000);
+        } catch (fallbackErr) {
+          console.warn(`[AudioCache] Fallback yt-dlp web download error: ${fallbackErr.message}`);
+        }
+
+        result = await finalizeDownloadedFile(tempPrefix);
+        if (result) return result;
+      }
     }
 
-    let result = await finalizeDownloadedFile(tempPrefix);
-    if (result) return result;
-
-    // Strategy 3: yt-dlp file download with web client fallback
-    console.log(`[AudioCache] Running yt-dlp fallback (web) for ${videoId}...`);
-    try {
-      await runProcess(bin, [
-        ...baseArgs,
-        '--extractor-args', 'youtube:player_client=web',
-        '-f', 'ba/140/251/18/b',
-        '-o', `${tempPrefix}.%(ext)s`,
-        ytUrl
-      ], 30000);
-    } catch (fallbackErr) {
-      console.warn(`[AudioCache] Fallback yt-dlp web download error: ${fallbackErr.message}`);
-    }
-
-    result = await finalizeDownloadedFile(tempPrefix);
-    if (result) return result;
-
-    // Strategy 4: Resilient Invidious Proxy Stream Fallback (Multi-instance failover)
-    console.log(`[AudioCache] Attempting Invidious proxy stream fallback for ${videoId}...`);
+    // Strategy 4: Fast Parallel Invidious Proxy Stream Fallback (Multi-instance failover)
+    console.log(`[AudioCache] Running fast parallel Invidious proxy fallback for ${videoId}...`);
     const invidiousInstances = [
       'https://yt.chocolatemoo53.com',
       'https://invidious.nerdvpn.de',
       'https://inv.nadeko.net',
+      'https://invidious.private.coffee',
       'https://invidious.jing.rocks',
     ];
 
-    for (const instance of invidiousInstances) {
-      try {
-        const invUrl = `${instance}/latest_version?id=${videoId}&itag=140&local=true`;
+    try {
+      const fetchFromInstance = async (inst) => {
+        const invUrl = `${inst}/latest_version?id=${videoId}&itag=140&local=true`;
         const invRes = await fetch(invUrl, {
           headers: {
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
           },
-          signal: AbortSignal.timeout(20000),
+          signal: AbortSignal.timeout(12000),
         });
 
-        if (invRes.ok) {
-          const contentType = invRes.headers.get('content-type') || '';
-          if (!contentType.includes('text/html')) {
-            const arrayBuf = await invRes.arrayBuffer();
-            if (arrayBuf && arrayBuf.byteLength > 10000) {
-              const tempFile = `${tempPrefix}.invidious.m4a`;
-              fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
+        if (!invRes.ok) throw new Error(`${inst} returned HTTP ${invRes.status}`);
+        const contentType = invRes.headers.get('content-type') || '';
+        if (contentType.includes('text/html')) throw new Error(`${inst} returned HTML`);
+        const arrayBuf = await invRes.arrayBuffer();
+        if (!arrayBuf || arrayBuf.byteLength < 10000) throw new Error(`${inst} returned too few bytes`);
+        return { buffer: Buffer.from(arrayBuf), instance: inst };
+      };
 
-              if (ffmpegBinary) {
-                try {
-                  await runProcess(ffmpegBinary, [
-                    '-y',
-                    '-i', tempFile,
-                    '-vn',
-                    '-acodec', 'libmp3lame',
-                    '-q:a', '2',
-                    targetMp3
-                  ], 30000);
-                  try { fs.unlinkSync(tempFile); } catch (_) {}
-                  if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
-                    console.log(`[AudioCache] Invidious fallback cached MP3 for ${videoId}`);
-                    return targetMp3;
-                  }
-                } catch (_) {}
-              }
+      const winner = await Promise.any(invidiousInstances.map(inst => fetchFromInstance(inst)));
+      if (winner && winner.buffer) {
+        console.log(`[AudioCache] Invidious fallback succeeded from ${winner.instance} (${(winner.buffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
+        const tempFile = `${tempPrefix}.invidious.m4a`;
+        fs.writeFileSync(tempFile, winner.buffer);
 
-              const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
-              fs.renameSync(tempFile, m4aTarget);
-              console.log(`[AudioCache] Invidious fallback saved m4a for ${videoId}`);
-              return m4aTarget;
+        if (ffmpegBinary) {
+          try {
+            await runProcess(ffmpegBinary, [
+              '-y',
+              '-i', tempFile,
+              '-vn',
+              '-acodec', 'libmp3lame',
+              '-q:a', '2',
+              targetMp3
+            ], 30000);
+            try { fs.unlinkSync(tempFile); } catch (_) {}
+            if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+              console.log(`[AudioCache] Invidious fallback cached MP3 for ${videoId}`);
+              return targetMp3;
             }
-          }
+          } catch (_) {}
         }
-      } catch (invErr) {
-        console.warn(`[AudioCache] Invidious fallback on ${instance} failed:`, invErr.message);
+
+        const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
+        fs.renameSync(tempFile, m4aTarget);
+        console.log(`[AudioCache] Invidious fallback saved m4a for ${videoId}`);
+        return m4aTarget;
       }
+    } catch (invErr) {
+      console.warn(`[AudioCache] All Invidious fallbacks failed:`, invErr.message);
     }
 
-    result = await finalizeDownloadedFile(tempPrefix);
-    if (result) return result;
+    const finalCheck = await finalizeDownloadedFile(tempPrefix);
+    if (finalCheck) return finalCheck;
 
     throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
   })();
@@ -528,6 +543,39 @@ const server = http.createServer(async (req, res) => {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const videoId = reqUrl.searchParams.get('id') || 'dQw4w9WgXcQ';
     const client = reqUrl.searchParams.get('client') || 'android';
+    const mode = reqUrl.searchParams.get('mode');
+
+    if (mode === 'invidious') {
+      const invidiousInstances = [
+        'https://yt.chocolatemoo53.com',
+        'https://invidious.nerdvpn.de',
+        'https://inv.nadeko.net',
+        'https://invidious.jing.rocks',
+        'https://invidious.private.coffee',
+      ];
+      const results = [];
+      for (const inst of invidiousInstances) {
+        try {
+          const invUrl = `${inst}/latest_version?id=${videoId}&itag=140&local=true`;
+          const t0 = Date.now();
+          const r = await fetch(invUrl, {
+            headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36' },
+            signal: AbortSignal.timeout(6000),
+          });
+          results.push({
+            inst,
+            status: r.status,
+            contentType: r.headers.get('content-type'),
+            contentLength: r.headers.get('content-length'),
+            ms: Date.now() - t0,
+          });
+        } catch (err) {
+          results.push({ inst, error: err.message });
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      return res.end(JSON.stringify({ videoId, results }, null, 2));
+    }
 
     try {
       const bin = await getYtDlp();
