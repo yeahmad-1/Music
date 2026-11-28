@@ -48,6 +48,8 @@ yarn-error.*
 /bin/
 .app_settings.json
 audio_cache/
+*.part
+cookies.txt
 
 
 

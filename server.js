@@ -175,6 +175,11 @@ async function downloadAudioToCache(videoId) {
     const targetMp3 = path.join(CACHE_DIR, `${videoId}.mp3`);
     const tempPrefix = path.join(CACHE_DIR, `temp_${videoId}_${Date.now()}`);
 
+    const cookiesFile = path.join(__dirname, 'cookies.txt');
+    if (process.env.YOUTUBE_COOKIES && !fs.existsSync(cookiesFile)) {
+      try { fs.writeFileSync(cookiesFile, process.env.YOUTUBE_COOKIES.trim(), 'utf8'); } catch (_) {}
+    }
+
     const baseArgs = [
       '--no-check-certificates',
       '--remote-components', 'ejs:github',
@@ -184,6 +189,10 @@ async function downloadAudioToCache(videoId) {
       '--no-warnings',
       '--socket-timeout', '20',
     ];
+
+    if (fs.existsSync(cookiesFile) && fs.statSync(cookiesFile).size > 10) {
+      baseArgs.push('--cookies', cookiesFile);
+    }
 
     const finalizeDownloadedFile = async (prefix) => {
       const files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(prefix)));
@@ -402,6 +411,10 @@ async function downloadAudioToCache(videoId) {
 
     const finalCheck = await finalizeDownloadedFile(tempPrefix);
     if (finalCheck) return finalCheck;
+
+    if (isBotChallenged) {
+      throw new Error('YouTube cloud verification: The cloud server (Render) IP is restricted by YouTube for this track. You can set YOUTUBE_COOKIES in Render environment variables, or run the app locally (npm start) on your residential connection for unrestricted downloads.');
+    }
 
     throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
   })();

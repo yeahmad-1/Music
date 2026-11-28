@@ -91,7 +91,7 @@ export const DownloadStatusBanner: React.FC = () => {
                   </Text>
                 )}
                 {isError && task.errorMessage && (
-                  <Text variant="labelSmall" style={{ color: '#EF4444', fontSize: 11 }} numberOfLines={1}>
+                  <Text variant="labelSmall" style={{ color: '#EF4444', fontSize: 11, marginTop: 2, lineHeight: 15 }} numberOfLines={3}>
                     {task.errorMessage}
                   </Text>
                 )}
