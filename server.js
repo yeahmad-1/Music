@@ -177,6 +177,7 @@ async function downloadAudioToCache(videoId) {
 
     const baseArgs = [
       '--no-check-certificates',
+      '--remote-components', 'ejs:github',
       '--js-runtimes', `node:${process.execPath}`,
       '-4',
       '--no-playlist',
@@ -221,18 +222,17 @@ async function downloadAudioToCache(videoId) {
       return null;
     };
 
-    // Strategy 1: Direct stream resolution using mobile player client + high-speed CDN fetch
+    // Strategy 1: Direct stream resolution with remote EJS solver + fast CDN fetch
     console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
     let directStreamUrl = null;
     let isBotChallenged = false;
     try {
       const getUrlProc = await runProcess(bin, [
         ...baseArgs,
-        '--extractor-args', 'youtube:player_client=android',
         '-f', 'ba/140/251/18/b',
         '-g',
         ytUrl
-      ], 12000);
+      ], 15000);
 
       const candidate = (getUrlProc.stdout || '')
         .split(/\r?\n/)
@@ -300,18 +300,17 @@ async function downloadAudioToCache(videoId) {
     }
 
     if (!isBotChallenged) {
-      // Strategy 2: yt-dlp file download with Android player client
-      console.log(`[AudioCache] Running yt-dlp file downloader (android) for ${videoId}...`);
+      // Strategy 2: yt-dlp file download with EJS challenge solver
+      console.log(`[AudioCache] Running yt-dlp file downloader for ${videoId}...`);
       try {
         await runProcess(bin, [
           ...baseArgs,
-          '--extractor-args', 'youtube:player_client=android',
           '-f', 'ba/140/251/18/b',
           '-o', `${tempPrefix}.%(ext)s`,
           ytUrl
-        ], 30000);
+        ], 35000);
       } catch (procErr) {
-        console.warn(`[AudioCache] Primary yt-dlp android download error: ${procErr.message}`);
+        console.warn(`[AudioCache] Primary yt-dlp download error: ${procErr.message}`);
         if (procErr.message && (procErr.message.includes('not a bot') || procErr.message.includes('Sign in'))) {
           isBotChallenged = true;
         }
@@ -321,18 +320,18 @@ async function downloadAudioToCache(videoId) {
       if (result) return result;
 
       if (!isBotChallenged) {
-        // Strategy 3: yt-dlp file download with web client fallback
-        console.log(`[AudioCache] Running yt-dlp fallback (web) for ${videoId}...`);
+        // Strategy 3: yt-dlp file download with Android client fallback
+        console.log(`[AudioCache] Running yt-dlp fallback (android) for ${videoId}...`);
         try {
           await runProcess(bin, [
             ...baseArgs,
-            '--extractor-args', 'youtube:player_client=web',
+            '--extractor-args', 'youtube:player_client=android',
             '-f', 'ba/140/251/18/b',
             '-o', `${tempPrefix}.%(ext)s`,
             ytUrl
-          ], 20000);
+          ], 25000);
         } catch (fallbackErr) {
-          console.warn(`[AudioCache] Fallback yt-dlp web download error: ${fallbackErr.message}`);
+          console.warn(`[AudioCache] Fallback yt-dlp android download error: ${fallbackErr.message}`);
         }
 
         result = await finalizeDownloadedFile(tempPrefix);
@@ -581,12 +580,12 @@ const server = http.createServer(async (req, res) => {
       const bin = await getYtDlp();
       const testArgs = [
         '--no-check-certificates',
+        '--remote-components', 'ejs:github',
         '--js-runtimes', `node:${process.execPath}`,
         '-4',
         '--socket-timeout', '15',
         '--no-playlist',
         '--no-warnings',
-        '--extractor-args', `youtube:player_client=${client}`,
         '-f', 'ba/140/251/18/b',
         '--get-url',
         `https://www.youtube.com/watch?v=${videoId}`,
