@@ -175,19 +175,63 @@ async function downloadAudioToCache(videoId) {
     const targetMp3 = path.join(CACHE_DIR, `${videoId}.mp3`);
     const tempPrefix = path.join(CACHE_DIR, `temp_${videoId}_${Date.now()}`);
 
+    const baseArgs = [
+      '--no-check-certificates',
+      '--js-runtimes', `node:${process.execPath}`,
+      '-4',
+      '--no-playlist',
+      '--no-warnings',
+      '--socket-timeout', '20',
+    ];
+
+    const finalizeDownloadedFile = async (prefix) => {
+      const files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(prefix)));
+      if (files.length > 0) {
+        const generated = path.join(CACHE_DIR, files[0]);
+        const ext = path.extname(generated).toLowerCase();
+
+        // Convert to clean standard MP3 if ffmpeg is available
+        if (ext !== '.mp3' && ffmpegBinary) {
+          try {
+            await runProcess(ffmpegBinary, [
+              '-y',
+              '-i', generated,
+              '-vn',
+              '-acodec', 'libmp3lame',
+              '-q:a', '2',
+              targetMp3
+            ], 30000);
+            try { fs.unlinkSync(generated); } catch (_) {}
+            if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+              console.log(`[AudioCache] Cached MP3 for ${videoId}`);
+              return targetMp3;
+            }
+          } catch (convErr) {
+            console.warn('[AudioCache] Background MP3 conversion failed, serving original format:', convErr.message);
+          }
+        }
+
+        const targetFile = path.join(CACHE_DIR, `${videoId}${ext}`);
+        if (fs.existsSync(targetFile)) {
+          try { fs.unlinkSync(targetFile); } catch (_) {}
+        }
+        fs.renameSync(generated, targetFile);
+        return targetFile;
+      }
+      return null;
+    };
+
     // Strategy 1: Direct stream resolution using mobile player client + high-speed CDN fetch
     console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
     let directStreamUrl = null;
     try {
-      const getUrlProc = spawnSync(bin, [
-        '--no-check-certificates',
-        '--no-playlist',
-        '--no-warnings',
-        '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5,mediaconnect',
-        '-f', 'ba/b/18',
+      const getUrlProc = await runProcess(bin, [
+        ...baseArgs,
+        '--extractor-args', 'youtube:player_client=android',
+        '-f', 'ba/140/251/18/b',
         '-g',
         ytUrl
-      ], { encoding: 'utf8', timeout: 20000 });
+      ], 15000);
 
       const candidate = (getUrlProc.stdout || '')
         .split(/\r?\n/)
@@ -251,71 +295,99 @@ async function downloadAudioToCache(videoId) {
       }
     }
 
-    // Strategy 2: yt-dlp file download with Android & TV player clients
-    console.log(`[AudioCache] Running yt-dlp file downloader for ${videoId}...`);
+    // Strategy 2: yt-dlp file download with Android player client
+    console.log(`[AudioCache] Running yt-dlp file downloader (android) for ${videoId}...`);
     try {
       await runProcess(bin, [
-        '--no-check-certificates',
-        '--socket-timeout', '25',
-        '--no-playlist',
-        '--no-progress',
-        '--no-warnings',
-        '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5,mediaconnect',
-        '-f', 'ba/b/18',
+        ...baseArgs,
+        '--extractor-args', 'youtube:player_client=android',
+        '-f', 'ba/140/251/18/b',
         '-o', `${tempPrefix}.%(ext)s`,
         ytUrl
-      ], 45000);
+      ], 40000);
     } catch (procErr) {
-      console.warn(`[AudioCache] Primary yt-dlp download attempt error: ${procErr.message}`);
+      console.warn(`[AudioCache] Primary yt-dlp android download error: ${procErr.message}`);
+    }
+
+    let result = await finalizeDownloadedFile(tempPrefix);
+    if (result) return result;
+
+    // Strategy 3: yt-dlp file download with web client fallback
+    console.log(`[AudioCache] Running yt-dlp fallback (web) for ${videoId}...`);
+    try {
+      await runProcess(bin, [
+        ...baseArgs,
+        '--extractor-args', 'youtube:player_client=web',
+        '-f', 'ba/140/251/18/b',
+        '-o', `${tempPrefix}.%(ext)s`,
+        ytUrl
+      ], 30000);
+    } catch (fallbackErr) {
+      console.warn(`[AudioCache] Fallback yt-dlp web download error: ${fallbackErr.message}`);
+    }
+
+    result = await finalizeDownloadedFile(tempPrefix);
+    if (result) return result;
+
+    // Strategy 4: Resilient Invidious Proxy Stream Fallback (Multi-instance failover)
+    console.log(`[AudioCache] Attempting Invidious proxy stream fallback for ${videoId}...`);
+    const invidiousInstances = [
+      'https://yt.chocolatemoo53.com',
+      'https://invidious.nerdvpn.de',
+      'https://inv.nadeko.net',
+      'https://invidious.jing.rocks',
+    ];
+
+    for (const instance of invidiousInstances) {
       try {
-        await runProcess(bin, [
-          '--no-check-certificates',
-          '--no-playlist',
-          '--no-warnings',
-          '--extractor-args', 'youtube:player_client=android',
-          '-f', 'ba/b/18',
-          '-o', `${tempPrefix}.%(ext)s`,
-          ytUrl
-        ], 35000);
-      } catch (fallbackErr) {
-        console.error(`[AudioCache] Fallback yt-dlp download error: ${fallbackErr.message}`);
-      }
-    }
+        const invUrl = `${instance}/latest_version?id=${videoId}&itag=140&local=true`;
+        const invRes = await fetch(invUrl, {
+          headers: {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(20000),
+        });
 
-    // Check if any file was downloaded
-    const files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(tempPrefix)));
-    if (files.length > 0) {
-      const generated = path.join(CACHE_DIR, files[0]);
-      const ext = path.extname(generated).toLowerCase();
+        if (invRes.ok) {
+          const contentType = invRes.headers.get('content-type') || '';
+          if (!contentType.includes('text/html')) {
+            const arrayBuf = await invRes.arrayBuffer();
+            if (arrayBuf && arrayBuf.byteLength > 10000) {
+              const tempFile = `${tempPrefix}.invidious.m4a`;
+              fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
 
-      // Convert to clean standard MP3 if ffmpeg is available
-      if (ext !== '.mp3' && ffmpegBinary) {
-        try {
-          await runProcess(ffmpegBinary, [
-            '-y',
-            '-i', generated,
-            '-vn',
-            '-acodec', 'libmp3lame',
-            '-q:a', '2',
-            targetMp3
-          ], 30000);
-          try { fs.unlinkSync(generated); } catch (_) {}
-          if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
-            console.log(`[AudioCache] Cached MP3 for ${videoId}`);
-            return targetMp3;
+              if (ffmpegBinary) {
+                try {
+                  await runProcess(ffmpegBinary, [
+                    '-y',
+                    '-i', tempFile,
+                    '-vn',
+                    '-acodec', 'libmp3lame',
+                    '-q:a', '2',
+                    targetMp3
+                  ], 30000);
+                  try { fs.unlinkSync(tempFile); } catch (_) {}
+                  if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+                    console.log(`[AudioCache] Invidious fallback cached MP3 for ${videoId}`);
+                    return targetMp3;
+                  }
+                } catch (_) {}
+              }
+
+              const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
+              fs.renameSync(tempFile, m4aTarget);
+              console.log(`[AudioCache] Invidious fallback saved m4a for ${videoId}`);
+              return m4aTarget;
+            }
           }
-        } catch (convErr) {
-          console.warn('[AudioCache] Background MP3 conversion failed, serving original format:', convErr.message);
         }
+      } catch (invErr) {
+        console.warn(`[AudioCache] Invidious fallback on ${instance} failed:`, invErr.message);
       }
-
-      const targetFile = path.join(CACHE_DIR, `${videoId}${ext}`);
-      if (fs.existsSync(targetFile)) {
-        try { fs.unlinkSync(targetFile); } catch (_) {}
-      }
-      fs.renameSync(generated, targetFile);
-      return targetFile;
     }
+
+    result = await finalizeDownloadedFile(tempPrefix);
+    if (result) return result;
 
     throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
   })();
@@ -368,14 +440,16 @@ async function resolveYouTubeAudio(videoUrl) {
     const bin = await getYtDlp();
     if (bin) {
       try {
-        const titleProc = spawnSync(bin, [
+        const titleProc = await runProcess(bin, [
           '--no-check-certificates',
+          '--js-runtimes', `node:${process.execPath}`,
+          '-4',
           '--no-playlist',
           '--no-warnings',
-          '--extractor-args', 'youtube:player_client=android,android_music,tvhtml5',
+          '--extractor-args', 'youtube:player_client=android',
           '--print', '%(title)s',
           `https://www.youtube.com/watch?v=${videoId}`
-        ], { encoding: 'utf8', timeout: 12000 });
+        ], 12000);
         if (titleProc.stdout && titleProc.stdout.trim()) {
           title = titleProc.stdout.trim();
         }
@@ -452,18 +526,20 @@ const server = http.createServer(async (req, res) => {
   // API: Diagnostics for stream resolution on Cloud Host
   if (req.url.startsWith('/api/diag')) {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
-    const videoId = reqUrl.searchParams.get('id') || 'xvT1jH8B9AM';
-    const client = reqUrl.searchParams.get('client') || 'android,android_music,tvhtml5';
+    const videoId = reqUrl.searchParams.get('id') || 'dQw4w9WgXcQ';
+    const client = reqUrl.searchParams.get('client') || 'android';
 
     try {
       const bin = await getYtDlp();
       const testArgs = [
         '--no-check-certificates',
+        '--js-runtimes', `node:${process.execPath}`,
+        '-4',
         '--socket-timeout', '15',
         '--no-playlist',
         '--no-warnings',
         '--extractor-args', `youtube:player_client=${client}`,
-        '-f', 'ba/b/18',
+        '-f', 'ba/140/251/18/b',
         '--get-url',
         `https://www.youtube.com/watch?v=${videoId}`,
       ];
