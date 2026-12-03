@@ -28,6 +28,7 @@ export interface DownloadTask {
   id: string;
   url: string;
   title: string;
+  customName?: string;
   status: 'downloading' | 'completed' | 'error';
   errorMessage?: string;
   startedAt: number;
@@ -49,7 +50,11 @@ interface AudioContextType {
   dismissDownloadTask: (id: string) => void;
   retryDownloadTask: (id: string) => void;
   importSongs: (assets: any[]) => Promise<void>;
-  downloadFromYoutube: (url: string, customName?: string) => Promise<{ success: boolean; message?: string; song?: Song }>;
+  downloadFromYoutube: (
+    url: string,
+    customName?: string,
+    onTitleResolved?: (title: string) => void
+  ) => Promise<{ success: boolean; message?: string; song?: Song }>;
   playSong: (song: Song, customQueue?: Song[]) => Promise<void>;
   pauseSong: () => Promise<void>;
   resumeSong: () => Promise<void>;
@@ -77,11 +82,17 @@ export const usePlaybackStatus = () => {
   return useContext(PlaybackStatusContext);
 };
 
+function generateUniqueId(prefix = ''): string {
+  const rand = Math.random().toString(36).slice(2, 10);
+  const time = Date.now().toString(36);
+  return prefix ? `${prefix}_${time}_${rand}` : `${time}_${rand}`;
+}
+
 export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [playlist, setPlaylist] = useState<Song[]>([]);
   const [customPlaylists, setCustomPlaylists] = useState<CustomPlaylist[]>([]);
   const [currentSong, setCurrentSong] = useState<Song | null>(null);
-  const [sound, setSound] = useState<Audio.Sound | null>(null);
+  const [, setSound] = useState<Audio.Sound | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [playbackStatus, setPlaybackStatus] = useState<any>(null);
   const [isShuffle, setIsShuffle] = useState(false);
@@ -90,14 +101,49 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const [downloadTasks, setDownloadTasks] = useState<DownloadTask[]>([]);
 
   const soundRef = useRef<Audio.Sound | null>(null);
+  const isCustomQueueRef = useRef<boolean>(false);
+  const isHandlingFinishRef = useRef(false);
+  const playRequestIdRef = useRef(0);
+  const finishDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const finishSafetyTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastValidPositionRef = useRef<{ songId: string; positionMs: number }>({ songId: '', positionMs: 0 });
+  const downloadTasksRef = useRef<DownloadTask[]>(downloadTasks);
+  downloadTasksRef.current = downloadTasks;
+  const customPlaylistsRef = useRef<CustomPlaylist[]>(customPlaylists);
+  customPlaylistsRef.current = customPlaylists;
 
-  // Use refs to avoid closure stale state in status updates
-  const stateRef = useRef({ repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus });
-  useEffect(() => {
-    stateRef.current = { repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus };
-  }, [repeatMode, isShuffle, currentQueue, playlist, currentSong, playbackStatus]);
+  // Keep synchronous mutable refs to prevent stale closures anywhere in async audio callbacks
+  const stateRef = useRef({
+    repeatMode,
+    isShuffle,
+    currentQueue,
+    playlist,
+    currentSong,
+    playbackStatus,
+    isPlaying,
+  });
+  stateRef.current = {
+    repeatMode,
+    isShuffle,
+    currentQueue,
+    playlist,
+    currentSong,
+    playbackStatus,
+    isPlaying,
+  };
 
   const actionsRef = useRef<any>({});
+
+  const clearFinishTimers = () => {
+    if (finishDebounceRef.current) {
+      clearTimeout(finishDebounceRef.current);
+      finishDebounceRef.current = null;
+    }
+    if (finishSafetyTimeoutRef.current) {
+      clearTimeout(finishSafetyTimeoutRef.current);
+      finishSafetyTimeoutRef.current = null;
+    }
+  };
 
   useEffect(() => {
     loadData();
@@ -105,7 +151,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     if (Platform.OS === 'web') {
       webAudioPlayer.setOnSongEnded(() => {
-        handleSongFinished();
+        actionsRef.current.handleSongFinished?.();
       });
 
       webAudioPlayer.setMediaSessionActions({
@@ -118,6 +164,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     return () => {
+      clearFinishTimers();
       if (soundRef.current) {
         soundRef.current.unloadAsync().catch(() => {});
         soundRef.current = null;
@@ -149,61 +196,6 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
-  const loadData = async () => {
-    try {
-      const savedPlaylist = await AsyncStorage.getItem("playlist");
-      if (savedPlaylist) {
-        const parsed: Song[] = JSON.parse(savedPlaylist);
-        if (Platform.OS === 'web') {
-          // Rehydrate blob URLs from IndexedDB for web
-          const rehydrated = await Promise.all(
-            parsed.map(async (song) => {
-              try {
-                const freshUrl = await webAudioStorage.getAudioUrl(song.id);
-                if (freshUrl) {
-                  return { ...song, uri: freshUrl };
-                }
-              } catch (e) {
-                console.warn("Could not rehydrate audio for song", song.id, e);
-              }
-
-              // Resilience: If not found in IndexedDB, and song is from YouTube, prepare proxy URL fallback
-              const videoId = song.sourceUrl
-                ? YoutubeService.extractVideoId(song.sourceUrl)
-                : (song.source === 'youtube' ? YoutubeService.extractVideoId(song.uri) : null);
-              if (videoId) {
-                return { ...song, uri: YoutubeService.getProxyUrl(videoId) };
-              }
-              return song;
-            })
-          );
-          setPlaylist(rehydrated);
-        } else {
-          // iOS Sandbox Resilience:
-          // On iOS, the sandbox container UUID changes across app reinstalls and updates.
-          // If the stored URI no longer matches the current documentDirectory, update it.
-          const docDir = FileSystem.documentDirectory || "";
-          const updated = parsed.map(song => {
-            if (docDir && song.uri) {
-              const fileName = song.uri.split("/").pop();
-              if (fileName && !song.uri.startsWith(docDir)) {
-                return { ...song, uri: `${docDir}${fileName}` };
-              }
-            }
-            return song;
-          });
-          setPlaylist(updated);
-        }
-      }
-      const savedCustomPlaylists = await AsyncStorage.getItem("customPlaylists");
-      if (savedCustomPlaylists) {
-        setCustomPlaylists(JSON.parse(savedCustomPlaylists));
-      }
-    } catch (error) {
-      console.error("Failed to load data", error);
-    }
-  };
-
   const savePlaylist = async (newPlaylist: Song[]) => {
     try {
       await AsyncStorage.setItem("playlist", JSON.stringify(newPlaylist));
@@ -220,6 +212,82 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
   };
 
+  const commitPlaylist = async (nextPlaylist: Song[], syncCustomQueueIfInactive: boolean = true) => {
+    stateRef.current.playlist = nextPlaylist;
+    setPlaylist(nextPlaylist);
+
+    if (syncCustomQueueIfInactive) {
+      if (!isCustomQueueRef.current) {
+        stateRef.current.currentQueue = nextPlaylist;
+        setCurrentQueue(nextPlaylist);
+      } else {
+        // Keep metadata/URIs fresh and drop deleted items inside existing custom queue
+        const byId = new Map(nextPlaylist.map(s => [s.id, s]));
+        const syncedQueue = stateRef.current.currentQueue
+          .map(qSong => byId.get(qSong.id))
+          .filter((s): s is Song => Boolean(s));
+        stateRef.current.currentQueue = syncedQueue;
+        setCurrentQueue(syncedQueue);
+      }
+    }
+
+    await savePlaylist(nextPlaylist);
+  };
+
+  const loadData = async () => {
+    try {
+      const savedPlaylist = await AsyncStorage.getItem("playlist");
+      if (savedPlaylist) {
+        const parsed: Song[] = JSON.parse(savedPlaylist);
+        if (Platform.OS === 'web') {
+          const rehydrated = await Promise.all(
+            parsed.map(async (song) => {
+              try {
+                const freshUrl = await webAudioStorage.getAudioUrl(song.id);
+                if (freshUrl) {
+                  return { ...song, uri: freshUrl };
+                }
+              } catch (e) {
+                console.warn("Could not rehydrate audio for song", song.id, e);
+              }
+
+              const videoId = song.sourceUrl
+                ? YoutubeService.extractVideoId(song.sourceUrl)
+                : (song.source === 'youtube' ? YoutubeService.extractVideoId(song.uri) : null);
+              if (videoId) {
+                return { ...song, uri: YoutubeService.getProxyUrl(videoId) };
+              }
+              return song;
+            })
+          );
+          stateRef.current.playlist = rehydrated;
+          setPlaylist(rehydrated);
+        } else {
+          const docDir = FileSystem.documentDirectory || "";
+          const updated = parsed.map(song => {
+            if (docDir && song.uri) {
+              const fileName = song.uri.split("/").pop();
+              if (fileName && !song.uri.startsWith(docDir)) {
+                return { ...song, uri: `${docDir}${fileName}` };
+              }
+            }
+            return song;
+          });
+          stateRef.current.playlist = updated;
+          setPlaylist(updated);
+        }
+      }
+      const savedCustomPlaylists = await AsyncStorage.getItem("customPlaylists");
+      if (savedCustomPlaylists) {
+        const parsedCustom: CustomPlaylist[] = JSON.parse(savedCustomPlaylists);
+        customPlaylistsRef.current = parsedCustom;
+        setCustomPlaylists(parsedCustom);
+      }
+    } catch (error) {
+      console.error("Failed to load data", error);
+    }
+  };
+
   const importSongs = async (assets: any[]) => {
     try {
       const newSongs: Song[] = [];
@@ -230,7 +298,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         const rawName = asset.name || "audio.mp3";
         const sanitizedName = rawName.replace(/[^a-zA-Z0-9._-]/g, "_");
         const displayName = rawName.replace(/\.[^/.]+$/, "") || rawName;
-        const id = Math.random().toString(36).substr(2, 9);
+        const id = generateUniqueId('imp');
         let destinationUri = "";
 
         if (isWeb) {
@@ -252,7 +320,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         } else {
           const fileName = `${Date.now()}_${sanitizedName}`;
           destinationUri = `${docDir}${fileName}`;
-          
+
           await FileSystem.copyAsync({
             from: asset.uri,
             to: destinationUri,
@@ -269,9 +337,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         });
       }
 
-      const updatedPlaylist = [...newSongs, ...playlist];
-      setPlaylist(updatedPlaylist);
-      await savePlaylist(updatedPlaylist);
+      const updatedPlaylist = [...newSongs, ...stateRef.current.playlist];
+      await commitPlaylist(updatedPlaylist, true);
     } catch (error) {
       console.error("Error importing songs", error);
     }
@@ -279,17 +346,19 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const downloadFromYoutube = async (
     url: string,
-    customName?: string
+    customName?: string,
+    onTitleResolved?: (title: string) => void
   ): Promise<{ success: boolean; message?: string; song?: Song }> => {
     try {
       const audioInfo = await YoutubeService.resolveAudio(url);
       const trackName = customName?.trim() || audioInfo.title;
+      onTitleResolved?.(trackName);
+
       const sanitizedName = trackName.replace(/[^a-zA-Z0-9._-]/g, "_");
-      const id = Math.random().toString(36).substr(2, 9);
+      const id = generateUniqueId('yt');
       let destinationUri = "";
 
       if (Platform.OS === 'web') {
-        // In browser: download stream into Blob and store in IndexedDB
         const videoId = audioInfo.videoId || YoutubeService.extractVideoId(url) || '';
         const candidateStreamUrls = videoId
           ? YoutubeService.getCandidateProxyUrls(videoId)
@@ -333,7 +402,6 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         try {
           destinationUri = await webAudioStorage.storeAudio(id, properBlob);
         } catch {
-          // If IndexedDB storage fails, fall back to in-memory blob URL
           destinationUri = URL.createObjectURL(properBlob);
         }
       } else {
@@ -357,11 +425,8 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         sourceUrl: url,
       };
 
-      setPlaylist(prev => {
-        const updated = [newSong, ...prev.filter(s => s.id !== newSong.id)];
-        savePlaylist(updated);
-        return updated;
-      });
+      const updatedPlaylist = [newSong, ...stateRef.current.playlist.filter(s => s.id !== newSong.id)];
+      await commitPlaylist(updatedPlaylist, true);
 
       return { success: true, song: newSong };
     } catch (err: any) {
@@ -371,23 +436,30 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const startBackgroundDownload = async (url: string, customName?: string): Promise<string> => {
-    const taskId = Math.random().toString(36).substr(2, 9);
-    const initialTitle = customName?.trim() || 'Downloading audio track...';
+    const taskId = generateUniqueId('dl');
+    const trimmedCustom = customName?.trim() || undefined;
+    const initialTitle = trimmedCustom || 'Resolving track info...';
 
     const newTask: DownloadTask = {
       id: taskId,
       url,
       title: initialTitle,
+      customName: trimmedCustom,
       status: 'downloading',
       startedAt: Date.now(),
     };
 
     setDownloadTasks(prev => [newTask, ...prev]);
 
-    // Asynchronous background download so the UI remains 100% responsive
     (async () => {
       try {
-        const result = await downloadFromYoutube(url, customName);
+        const result = await downloadFromYoutube(url, trimmedCustom, (resolvedTitle) => {
+          setDownloadTasks(prev =>
+            prev.map(t =>
+              t.id === taskId ? { ...t, title: resolvedTitle } : t
+            )
+          );
+        });
         if (result.success && result.song) {
           const downloadedSong = result.song;
           setDownloadTasks(prev =>
@@ -402,13 +474,11 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
                 : t
             )
           );
-          // Auto-dismiss completed banner after 7 seconds
           setTimeout(() => {
             setDownloadTasks(prev => prev.filter(t => t.id !== taskId));
           }, 7000);
         } else {
-          const rawMsg = result.message || '';
-          const friendlyMsg = rawMsg || 'Download failed. Please check the URL and try again.';
+          const friendlyMsg = result.message || 'Download failed. Please check the URL and try again.';
           setDownloadTasks(prev =>
             prev.map(t =>
               t.id === taskId
@@ -422,8 +492,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           );
         }
       } catch (err: any) {
-        const rawMsg = err?.message || '';
-        const friendlyMsg = rawMsg || 'Download failed.';
+        const friendlyMsg = err?.message || 'Download failed.';
         setDownloadTasks(prev =>
           prev.map(t =>
             t.id === taskId
@@ -446,32 +515,61 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const retryDownloadTask = (id: string) => {
-    const task = downloadTasks.find(t => t.id === id);
+    const task = downloadTasksRef.current.find(t => t.id === id);
     if (task) {
       dismissDownloadTask(id);
-      startBackgroundDownload(task.url, task.title);
+      startBackgroundDownload(task.url, task.customName);
     }
   };
 
-  const isHandlingFinishRef = useRef(false);
-  const playRequestIdRef = useRef(0);
-  const finishDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const getActiveQueue = (fallbackSong?: Song | null): Song[] => {
+    const { currentQueue: q, playlist: p } = stateRef.current;
+    let base = isCustomQueueRef.current && q.length > 0 ? q : p;
+    if (fallbackSong && base.length > 0 && !base.some(s => s.id === fallbackSong.id)) {
+      // If active queue somehow lacks current song (e.g. played from Completed banner while viewing filtered list), fallback to main playlist
+      if (p.some(s => s.id === fallbackSong.id)) {
+        isCustomQueueRef.current = false;
+        base = p;
+      }
+    }
+    return base;
+  };
 
   const handleSongFinished = () => {
     if (isHandlingFinishRef.current) return;
     isHandlingFinishRef.current = true;
+    clearFinishTimers();
 
-    // Safety: always reset the flag after 5 seconds in case nextSong fails
-    setTimeout(() => {
+    finishSafetyTimeoutRef.current = setTimeout(() => {
+      finishSafetyTimeoutRef.current = null;
       isHandlingFinishRef.current = false;
     }, 5000);
 
-    const { repeatMode } = stateRef.current;
-    if (repeatMode === "one") {
+    const { repeatMode: activeRepeat, currentSong: activeSong } = stateRef.current;
+    if (activeRepeat === "one") {
+      if (activeSong) {
+        lastValidPositionRef.current = { songId: activeSong.id, positionMs: 0 };
+      }
       if (Platform.OS === 'web') {
-        webAudioPlayer.replay().catch(() => { isHandlingFinishRef.current = false; });
+        webAudioPlayer.replay()
+          .then(() => {
+            clearFinishTimers();
+            isHandlingFinishRef.current = false;
+          })
+          .catch(() => {
+            clearFinishTimers();
+            isHandlingFinishRef.current = false;
+          });
       } else {
-        soundRef.current?.replayAsync().catch(() => { isHandlingFinishRef.current = false; });
+        soundRef.current?.replayAsync()
+          .then(() => {
+            clearFinishTimers();
+            isHandlingFinishRef.current = false;
+          })
+          .catch(() => {
+            clearFinishTimers();
+            isHandlingFinishRef.current = false;
+          });
       }
     } else {
       internalNextSong();
@@ -479,66 +577,114 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const internalNextSong = () => {
-    const { isShuffle, currentQueue, playlist, currentSong, repeatMode } = stateRef.current;
-    const activeQueue = currentQueue.length > 0 ? currentQueue : playlist;
+    const { isShuffle: shuffleOn, currentSong: activeSong, repeatMode: activeRepeat } = stateRef.current;
+    const activeQueue = getActiveQueue(activeSong);
     if (activeQueue.length === 0) {
+      clearFinishTimers();
       isHandlingFinishRef.current = false;
       return;
     }
-    
+
     let nextIndex = 0;
-    if (isShuffle) {
-      nextIndex = Math.floor(Math.random() * activeQueue.length);
+    if (shuffleOn) {
+      if (activeQueue.length === 1) {
+        nextIndex = 0;
+      } else {
+        const currentIndex = activeQueue.findIndex(s => s.id === activeSong?.id);
+        do {
+          nextIndex = Math.floor(Math.random() * activeQueue.length);
+        } while (nextIndex === currentIndex && activeQueue.length > 1);
+      }
     } else {
-      const currentIndex = activeQueue.findIndex(s => s.id === currentSong?.id);
+      const currentIndex = activeQueue.findIndex(s => s.id === activeSong?.id);
       nextIndex = currentIndex + 1;
       if (nextIndex >= activeQueue.length) {
-        if (repeatMode === "all") {
+        if (activeRepeat === "all") {
           nextIndex = 0;
         } else {
-          // Reached end of queue in repeatMode "none"
           setIsPlaying(false);
+          stateRef.current.isPlaying = false;
+          clearFinishTimers();
           isHandlingFinishRef.current = false;
           return;
         }
       }
     }
-    playSong(activeQueue[nextIndex]);
+    playSong(activeQueue[nextIndex], isCustomQueueRef.current ? activeQueue : undefined);
   };
 
   const onPlaybackStatusUpdate = (status: any) => {
+    stateRef.current.playbackStatus = status;
     setPlaybackStatus(status);
-    setIsPlaying(status.isPlaying ?? false);
+    const playingNow = status.isPlaying ?? false;
+    stateRef.current.isPlaying = playingNow;
+    setIsPlaying(playingNow);
 
-    // Only use didJustFinish for native (Expo AV), never the position check for native
-    // For web, the WebAudioPlayer emits didJustFinish directly on the 'ended' event
-    const isFinished = status.didJustFinish === true;
+    const activeSongId = stateRef.current.currentSong?.id || '';
+    if (activeSongId && typeof status.positionMillis === 'number' && status.positionMillis > 0) {
+      lastValidPositionRef.current = { songId: activeSongId, positionMs: status.positionMillis };
+    }
 
-    if (isFinished && !isHandlingFinishRef.current) {
-      // Debounce to prevent double-trigger from rapid status updates
+    // Single source of truth: on Web, WebAudioPlayer fires onSongEnded directly from DOM 'ended'.
+    // On Native (Expo AV), process status.didJustFinish once with debounce.
+    if (Platform.OS !== 'web' && status.didJustFinish === true && !isHandlingFinishRef.current) {
       if (finishDebounceRef.current) clearTimeout(finishDebounceRef.current);
       finishDebounceRef.current = setTimeout(() => {
         finishDebounceRef.current = null;
         if (!isHandlingFinishRef.current) {
           handleSongFinished();
         }
-      }, 150);
+      }, 120);
+    }
+  };
+
+  const updateSongUriInState = (songId: string, newUri: string) => {
+    const nextPlaylist = stateRef.current.playlist.map(s =>
+      s.id === songId ? { ...s, uri: newUri } : s
+    );
+    stateRef.current.playlist = nextPlaylist;
+    setPlaylist(nextPlaylist);
+    const nextQueue = stateRef.current.currentQueue.map(s =>
+      s.id === songId ? { ...s, uri: newUri } : s
+    );
+    stateRef.current.currentQueue = nextQueue;
+    setCurrentQueue(nextQueue);
+    if (stateRef.current.currentSong?.id === songId) {
+      const updatedCur = { ...stateRef.current.currentSong, uri: newUri };
+      stateRef.current.currentSong = updatedCur;
+      setCurrentSong(updatedCur);
     }
   };
 
   const playSong = async (song: Song, customQueue?: Song[]) => {
     const currentRequestId = ++playRequestIdRef.current;
-    try {
-      isHandlingFinishRef.current = false;
+    clearFinishTimers();
+    isHandlingFinishRef.current = false;
 
-      const queueToUse = customQueue || (stateRef.current.currentQueue.length > 0 ? stateRef.current.currentQueue : playlist);
+    try {
+      const latestPlaylist = stateRef.current.playlist;
+      let queueToUse: Song[];
+      if (customQueue && customQueue.length > 0) {
+        isCustomQueueRef.current = true;
+        queueToUse = customQueue;
+      } else {
+        isCustomQueueRef.current = false;
+        queueToUse = latestPlaylist.some(s => s.id === song.id)
+          ? latestPlaylist
+          : [song, ...latestPlaylist];
+      }
+
       setCurrentQueue(queueToUse);
       stateRef.current.currentQueue = queueToUse;
+
+      // Reset position tracker for new track
+      if (lastValidPositionRef.current.songId !== song.id) {
+        lastValidPositionRef.current = { songId: song.id, positionMs: 0 };
+      }
+
       setCurrentSong(song);
       stateRef.current.currentSong = song;
 
-      // On Web: Always use webAudioPlayer to preserve the single persistent <audio> element
-      // and prevent mobile browser background/lock-screen autoplay restriction!
       if (Platform.OS === 'web') {
         let targetUri = song.uri;
         if (!targetUri) {
@@ -546,7 +692,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             const fresh = await webAudioStorage.getAudioUrl(song.id);
             if (fresh) {
               targetUri = fresh;
-              song.uri = fresh;
+              updateSongUriInState(song.id, fresh);
             }
           } catch (_) {}
         }
@@ -567,7 +713,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         let usedProxyStreamUrl: string | null = null;
         try {
-          await webAudioPlayer.loadAndPlay(targetUri, song);
+          await webAudioPlayer.loadAndPlay(targetUri, song, 0);
           if (currentRequestId !== playRequestIdRef.current) return;
           if (targetUri && targetUri.includes('/api/proxy-audio')) {
             usedProxyStreamUrl = targetUri;
@@ -581,14 +727,28 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             return;
           }
 
-          console.warn('[WebAudioPlayer] Primary playback failed, trying candidate endpoints:', playErr?.message);
+          console.warn('[WebAudioPlayer] Primary playback failed, recovering:', playErr?.message);
           let recovered = false;
-          if (videoId) {
+
+          // Step 1: Always rehydrate fresh blob URL from IndexedDB first (covers revoked/stale blob URIs!)
+          try {
+            const freshBlobUrl = await webAudioStorage.getAudioUrl(song.id);
+            if (currentRequestId !== playRequestIdRef.current) return;
+            if (freshBlobUrl && freshBlobUrl !== targetUri) {
+              await webAudioPlayer.loadAndPlay(freshBlobUrl, song, 0);
+              if (currentRequestId !== playRequestIdRef.current) return;
+              updateSongUriInState(song.id, freshBlobUrl);
+              recovered = true;
+            }
+          } catch (_) {}
+
+          // Step 2: If IndexedDB didn't recover and song is YouTube, try backend stream proxies
+          if (!recovered && videoId) {
             const candidates = YoutubeService.getCandidateProxyUrls(videoId);
             for (const cand of candidates) {
               if (currentRequestId !== playRequestIdRef.current) return;
               try {
-                await webAudioPlayer.loadAndPlay(cand, song);
+                await webAudioPlayer.loadAndPlay(cand, song, 0);
                 if (currentRequestId !== playRequestIdRef.current) return;
                 recovered = true;
                 usedProxyStreamUrl = cand;
@@ -607,7 +767,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             .then(async b => {
               if (b && b.size > 1000) {
                 const newUrl = await webAudioStorage.storeAudio(song.id, b);
-                song.uri = newUrl;
+                updateSongUriInState(song.id, newUrl);
               }
             })
             .catch(() => {});
@@ -630,6 +790,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
         soundRef.current = webSoundWrapper;
         setSound(webSoundWrapper);
+        stateRef.current.isPlaying = true;
         setIsPlaying(true);
         isHandlingFinishRef.current = false;
         return;
@@ -643,7 +804,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         soundRef.current = null;
       }
 
-      let targetUri = song.uri;
+      const targetUri = song.uri;
       const videoId = song.sourceUrl
         ? YoutubeService.extractVideoId(song.sourceUrl)
         : (song.source === 'youtube' ? YoutubeService.extractVideoId(song.uri) : null);
@@ -680,8 +841,14 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         if (!newSound) throw playErr;
       }
 
+      if (currentRequestId !== playRequestIdRef.current) {
+        await newSound.unloadAsync().catch(() => {});
+        return;
+      }
+
       soundRef.current = newSound;
       setSound(newSound);
+      stateRef.current.isPlaying = true;
       setIsPlaying(true);
       isHandlingFinishRef.current = false;
     } catch (error: any) {
@@ -691,90 +858,126 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ) {
         return;
       }
+      isHandlingFinishRef.current = false;
       console.error("Error playing song", error);
     }
   };
 
   const pauseSong = async () => {
+    const activeSong = stateRef.current.currentSong;
     if (Platform.OS === 'web') {
+      const st = webAudioPlayer.getStatus();
+      if (activeSong && st.positionMillis > 0) {
+        lastValidPositionRef.current = { songId: activeSong.id, positionMs: st.positionMillis };
+      }
       await webAudioPlayer.pause();
+      stateRef.current.isPlaying = false;
       setIsPlaying(false);
       return;
     }
     if (soundRef.current) {
+      try {
+        const st: any = await soundRef.current.getStatusAsync().catch(() => null);
+        if (activeSong && st?.isLoaded && st.positionMillis > 0) {
+          lastValidPositionRef.current = { songId: activeSong.id, positionMs: st.positionMillis };
+        }
+      } catch (_) {}
       await soundRef.current.pauseAsync().catch(() => {});
+      stateRef.current.isPlaying = false;
       setIsPlaying(false);
     }
   };
 
   const resumeSong = async () => {
+    const activeSong = stateRef.current.currentSong;
+    if (!activeSong) return;
+
+    const getSavedPosition = (livePosMs?: number) => {
+      if (typeof livePosMs === 'number' && livePosMs > 0) return livePosMs;
+      if (lastValidPositionRef.current.songId === activeSong.id) {
+        return lastValidPositionRef.current.positionMs;
+      }
+      return stateRef.current.playbackStatus?.positionMillis || 0;
+    };
+
     if (Platform.OS === 'web') {
+      const st = webAudioPlayer.getStatus();
+      const savedPosition = getSavedPosition(st.positionMillis);
       try {
         await webAudioPlayer.resume();
+        stateRef.current.isPlaying = true;
         setIsPlaying(true);
       } catch (err: any) {
-        console.warn('[AudioContext] Web resume failed, re-setup audio mode:', err?.message);
-        // If resume fails on web, try re-loading at current position
-        if (currentSong) {
-          const status = webAudioPlayer.getStatus();
-          const position = status.positionMillis || 0;
+        console.warn('[AudioContext] Web resume failed, recovering at saved position:', savedPosition, err?.message);
+        try {
+          let uri = activeSong.uri;
           try {
-            await webAudioPlayer.loadAndPlay(currentSong.uri, currentSong, position);
-            setIsPlaying(true);
-          } catch (e) {
-            console.error('[AudioContext] Web re-load on resume failed:', e);
+            const fresh = await webAudioStorage.getAudioUrl(activeSong.id);
+            if (fresh) {
+              uri = fresh;
+              updateSongUriInState(activeSong.id, fresh);
+            }
+          } catch (_) {}
+
+          if (!uri) {
+            const videoId = activeSong.sourceUrl
+              ? YoutubeService.extractVideoId(activeSong.sourceUrl)
+              : null;
+            if (videoId) uri = YoutubeService.getProxyUrl(videoId);
           }
+
+          await webAudioPlayer.loadAndPlay(uri, activeSong, savedPosition);
+          stateRef.current.isPlaying = true;
+          setIsPlaying(true);
+        } catch (e) {
+          console.error('[AudioContext] Web re-load on resume failed:', e);
         }
       }
       return;
     }
-    
-    // Native: re-setup audio session first (required after backgrounding on iOS)
+
+    // Native: re-setup audio session first (required after interruption/backgrounding on iOS/Android)
     try {
       await setupAudio();
     } catch (_) {}
-    
+
+    const savedPosition = getSavedPosition();
     if (soundRef.current) {
       try {
         await soundRef.current.playAsync();
+        stateRef.current.isPlaying = true;
         setIsPlaying(true);
       } catch (err: any) {
-        console.warn('[AudioContext] Native resume failed, trying to re-create sound:', err?.message);
-        // If playAsync fails (iOS killed the session), re-create the sound at the saved position
-        if (currentSong) {
-          const savedPosition = playbackStatus?.positionMillis || 0;
-          try {
-            if (soundRef.current) {
-              await soundRef.current.unloadAsync().catch(() => {});
-              soundRef.current = null;
-            }
-            const result = await Audio.Sound.createAsync(
-              { uri: currentSong.uri },
-              { shouldPlay: true, positionMillis: savedPosition, progressUpdateIntervalMillis: 250 },
-              onPlaybackStatusUpdate
-            );
-            if (result.status?.isLoaded) {
-              soundRef.current = result.sound;
-              setSound(result.sound);
-              setIsPlaying(true);
-            }
-          } catch (e) {
-            console.error('[AudioContext] Native re-create sound on resume failed:', e);
+        console.warn('[AudioContext] Native resume failed, re-creating at position:', savedPosition, err?.message);
+        try {
+          await soundRef.current.unloadAsync().catch(() => {});
+          soundRef.current = null;
+          const result = await Audio.Sound.createAsync(
+            { uri: activeSong.uri },
+            { shouldPlay: true, positionMillis: savedPosition, progressUpdateIntervalMillis: 250 },
+            onPlaybackStatusUpdate
+          );
+          if (result.status?.isLoaded) {
+            soundRef.current = result.sound;
+            setSound(result.sound);
+            stateRef.current.isPlaying = true;
+            setIsPlaying(true);
           }
+        } catch (e) {
+          console.error('[AudioContext] Native re-create sound on resume failed:', e);
         }
       }
-    } else if (currentSong) {
-      // soundRef is null but we have a current song — re-create it
-      const savedPosition = playbackStatus?.positionMillis || 0;
+    } else {
       try {
         const result = await Audio.Sound.createAsync(
-          { uri: currentSong.uri },
+          { uri: activeSong.uri },
           { shouldPlay: true, positionMillis: savedPosition, progressUpdateIntervalMillis: 250 },
           onPlaybackStatusUpdate
         );
         if (result.status?.isLoaded) {
           soundRef.current = result.sound;
           setSound(result.sound);
+          stateRef.current.isPlaying = true;
           setIsPlaying(true);
         }
       } catch (e) {
@@ -788,16 +991,20 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const previousSong = async () => {
-    const activeQueue = currentQueue.length > 0 ? currentQueue : playlist;
+    const activeSong = stateRef.current.currentSong;
+    const activeQueue = getActiveQueue(activeSong);
     if (activeQueue.length === 0) return;
-    const currentIndex = activeQueue.findIndex(s => s.id === currentSong?.id);
-    const prevIndex = (currentIndex - 1 + activeQueue.length) % activeQueue.length;
-    await playSong(activeQueue[prevIndex]);
+    const currentIndex = activeQueue.findIndex(s => s.id === activeSong?.id);
+    const prevIndex = currentIndex >= 0
+      ? (currentIndex - 1 + activeQueue.length) % activeQueue.length
+      : 0;
+    await playSong(activeQueue[prevIndex], isCustomQueueRef.current ? activeQueue : undefined);
   };
 
   const deleteSong = async (id: string) => {
     try {
-      const songToDelete = playlist.find(s => s.id === id);
+      const currentPlaylist = stateRef.current.playlist;
+      const songToDelete = currentPlaylist.find(s => s.id === id);
       if (!songToDelete) return;
 
       if (Platform.OS === 'web') {
@@ -809,19 +1016,18 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         await FileSystem.deleteAsync(songToDelete.uri, { idempotent: true }).catch(() => {});
       }
 
-      const updatedPlaylist = playlist.filter(s => s.id !== id);
-      setPlaylist(updatedPlaylist);
-      setCurrentQueue(prev => prev.filter(s => s.id !== id));
-      await savePlaylist(updatedPlaylist);
-      
-      const updatedCustom = customPlaylists.map(cp => ({
+      const updatedPlaylist = currentPlaylist.filter(s => s.id !== id);
+      await commitPlaylist(updatedPlaylist, true);
+
+      const updatedCustom = customPlaylistsRef.current.map(cp => ({
         ...cp,
         songIds: cp.songIds.filter(sid => sid !== id)
       }));
+      customPlaylistsRef.current = updatedCustom;
       setCustomPlaylists(updatedCustom);
       await saveCustomPlaylists(updatedCustom);
 
-      if (currentSong?.id === id) {
+      if (stateRef.current.currentSong?.id === id) {
         if (Platform.OS === 'web') {
           await webAudioPlayer.unload();
         } else if (soundRef.current) {
@@ -829,9 +1035,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           soundRef.current = null;
         }
         setSound(null);
+        stateRef.current.currentSong = null;
         setCurrentSong(null);
+        stateRef.current.isPlaying = false;
         setIsPlaying(false);
+        stateRef.current.playbackStatus = null;
         setPlaybackStatus(null);
+        lastValidPositionRef.current = { songId: '', positionMs: 0 };
       }
     } catch (error) {
       console.error("Error deleting song file", error);
@@ -840,8 +1050,9 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const deleteSongsBulk = async (ids: string[]) => {
     try {
-      const remaining = playlist.filter(s => !ids.includes(s.id));
-      const deleted = playlist.filter(s => ids.includes(s.id));
+      const currentPlaylist = stateRef.current.playlist;
+      const remaining = currentPlaylist.filter(s => !ids.includes(s.id));
+      const deleted = currentPlaylist.filter(s => ids.includes(s.id));
 
       for (const song of deleted) {
         try {
@@ -858,18 +1069,17 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         }
       }
 
-      setPlaylist(remaining);
-      setCurrentQueue(prev => prev.filter(s => !ids.includes(s.id)));
-      await savePlaylist(remaining);
+      await commitPlaylist(remaining, true);
 
-      const updatedCustom = customPlaylists.map(cp => ({
+      const updatedCustom = customPlaylistsRef.current.map(cp => ({
         ...cp,
         songIds: cp.songIds.filter(sid => !ids.includes(sid))
       }));
+      customPlaylistsRef.current = updatedCustom;
       setCustomPlaylists(updatedCustom);
       await saveCustomPlaylists(updatedCustom);
 
-      if (currentSong && ids.includes(currentSong.id)) {
+      if (stateRef.current.currentSong && ids.includes(stateRef.current.currentSong.id)) {
         if (Platform.OS === 'web') {
           await webAudioPlayer.unload();
         } else if (soundRef.current) {
@@ -877,9 +1087,13 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           soundRef.current = null;
         }
         setSound(null);
+        stateRef.current.currentSong = null;
         setCurrentSong(null);
+        stateRef.current.isPlaying = false;
         setIsPlaying(false);
+        stateRef.current.playbackStatus = null;
         setPlaybackStatus(null);
+        lastValidPositionRef.current = { songId: '', positionMs: 0 };
       }
     } catch (error) {
       console.error("Error deleting song files", error);
@@ -887,37 +1101,52 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const toggleFavorite = async (id: string) => {
-    const updatedPlaylist = playlist.map(s => 
+    const updatedPlaylist = stateRef.current.playlist.map(s =>
       s.id === id ? { ...s, isFavorite: !s.isFavorite } : s
     );
-    setPlaylist(updatedPlaylist);
-    await savePlaylist(updatedPlaylist);
-    if (currentSong?.id === id) {
-      setCurrentSong({ ...currentSong, isFavorite: !currentSong.isFavorite });
+    await commitPlaylist(updatedPlaylist, true);
+    if (stateRef.current.currentSong?.id === id) {
+      const nextCur = { ...stateRef.current.currentSong, isFavorite: !stateRef.current.currentSong.isFavorite };
+      stateRef.current.currentSong = nextCur;
+      setCurrentSong(nextCur);
     }
   };
 
   const setFavoritesBulk = async (ids: string[], status: boolean) => {
-    const updatedPlaylist = playlist.map(s => 
+    const updatedPlaylist = stateRef.current.playlist.map(s =>
       ids.includes(s.id) ? { ...s, isFavorite: status } : s
     );
-    setPlaylist(updatedPlaylist);
-    await savePlaylist(updatedPlaylist);
-    if (currentSong && ids.includes(currentSong.id)) {
-      setCurrentSong({ ...currentSong, isFavorite: status });
+    await commitPlaylist(updatedPlaylist, true);
+    if (stateRef.current.currentSong && ids.includes(stateRef.current.currentSong.id)) {
+      const nextCur = { ...stateRef.current.currentSong, isFavorite: status };
+      stateRef.current.currentSong = nextCur;
+      setCurrentSong(nextCur);
     }
   };
 
-  const toggleShuffle = () => setIsShuffle(!isShuffle);
+  const toggleShuffle = () => {
+    const next = !stateRef.current.isShuffle;
+    stateRef.current.isShuffle = next;
+    setIsShuffle(next);
+  };
 
   const toggleRepeat = () => {
     const modes: RepeatMode[] = ["none", "all", "one"];
-    const nextMode = modes[(modes.indexOf(repeatMode) + 1) % modes.length];
+    const nextMode = modes[(modes.indexOf(stateRef.current.repeatMode) + 1) % modes.length];
+    stateRef.current.repeatMode = nextMode;
     setRepeatMode(nextMode);
   };
 
   const seek = async (position: number) => {
-    setPlaybackStatus((prev: any) => (prev ? { ...prev, positionMillis: position } : prev));
+    const activeSong = stateRef.current.currentSong;
+    if (activeSong) {
+      lastValidPositionRef.current = { songId: activeSong.id, positionMs: position };
+    }
+    setPlaybackStatus((prev: any) => {
+      const next = prev ? { ...prev, positionMillis: position } : { positionMillis: position, durationMillis: 0 };
+      stateRef.current.playbackStatus = next;
+      return next;
+    });
     if (Platform.OS === 'web') {
       await webAudioPlayer.seek(position);
       return;
@@ -929,48 +1158,50 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const createCustomPlaylist = async (name: string, songIds: string[]) => {
     const newPlaylist: CustomPlaylist = {
-      id: Math.random().toString(36).substr(2, 9),
+      id: generateUniqueId('pl'),
       name,
       songIds
     };
-    const updated = [...customPlaylists, newPlaylist];
+    const updated = [...customPlaylistsRef.current, newPlaylist];
+    customPlaylistsRef.current = updated;
     setCustomPlaylists(updated);
     await saveCustomPlaylists(updated);
   };
 
   const deleteCustomPlaylist = async (id: string) => {
-    const updated = customPlaylists.filter(cp => cp.id !== id);
+    const updated = customPlaylistsRef.current.filter(cp => cp.id !== id);
+    customPlaylistsRef.current = updated;
     setCustomPlaylists(updated);
     await saveCustomPlaylists(updated);
   };
 
   const reorderSongs = async (oldIndex: number, newIndex: number) => {
-    const updated = [...playlist];
+    const updated = [...stateRef.current.playlist];
     const [moved] = updated.splice(oldIndex, 1);
     updated.splice(newIndex, 0, moved);
-    setPlaylist(updated);
-    setCurrentQueue(updated);
-    await savePlaylist(updated);
+    isCustomQueueRef.current = false;
+    await commitPlaylist(updated, true);
   };
 
   const updatePlaylistOrder = async (newPlaylist: Song[]) => {
-    setPlaylist(newPlaylist);
-    setCurrentQueue(newPlaylist);
-    await savePlaylist(newPlaylist);
+    isCustomQueueRef.current = false;
+    await commitPlaylist(newPlaylist, true);
   };
 
   const updateCustomPlaylistOrder = async (playlistId: string, newSongIds: string[]) => {
-    const updated = customPlaylists.map(cp =>
+    const updated = customPlaylistsRef.current.map(cp =>
       cp.id === playlistId ? { ...cp, songIds: newSongIds } : cp
     );
+    customPlaylistsRef.current = updated;
     setCustomPlaylists(updated);
     await saveCustomPlaylists(updated);
   };
 
   const removeSongsFromCustomPlaylist = async (playlistId: string, songIds: string[]) => {
-    const updated = customPlaylists.map(cp =>
+    const updated = customPlaylistsRef.current.map(cp =>
       cp.id === playlistId ? { ...cp, songIds: cp.songIds.filter(id => !songIds.includes(id)) } : cp
     );
+    customPlaylistsRef.current = updated;
     setCustomPlaylists(updated);
     await saveCustomPlaylists(updated);
   };
@@ -982,6 +1213,7 @@ export const AudioProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     nextSong,
     previousSong,
     seek,
+    handleSongFinished,
   };
 
   const audioContextValue = useMemo(() => ({
@@ -1042,4 +1274,3 @@ export const useAudio = () => {
   }
   return context;
 };
-

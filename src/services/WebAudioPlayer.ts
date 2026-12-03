@@ -22,13 +22,10 @@ export interface MediaSessionActions {
 /**
  * WebAudioPlayer: Singleton persistent audio controller for Web & Mobile Browsers.
  *
- * KEY ARCHITECTURE:
- * 1. Maintains ONE persistent HTMLAudioElement throughout the web app lifecycle.
- *    Reusing the same element prevents mobile browsers (Chrome on Android, Safari on iOS)
- *    from blocking autoplay on track transitions when the screen is locked or tab is in background.
- * 2. Directly integrates W3C navigator.mediaSession for lockscreen controls, notification drawer
- *    media widget, and preventing OS process freezing during background playback.
- * 3. Immediately triggers song transitions on native 'ended' DOM events with zero dead time.
+ * 1. Reuses ONE persistent HTMLAudioElement across tracks so mobile browsers preserve
+ *    autoplay permission when advancing tracks in the background / lockscreen.
+ * 2. Restores initial seek position AFTER metadata loads (never clobbered by .load()).
+ * 3. Integrates W3C MediaSession metadata, playbackState, positionState, and lockscreen buttons.
  */
 export class WebAudioPlayer {
   private static instance: WebAudioPlayer | null = null;
@@ -38,6 +35,7 @@ export class WebAudioPlayer {
   private currentSongInfo: { id: string; name: string; uri: string } | null = null;
   private mediaSessionActions: MediaSessionActions | null = null;
   private isEndedEmitted: boolean = false;
+  private pendingSeekTimer: (() => void) | null = null;
 
   private constructor() {
     if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof document !== 'undefined') {
@@ -73,7 +71,6 @@ export class WebAudioPlayer {
 
       this.audio = existing;
 
-      // Native DOM Event Listeners
       this.audio.addEventListener('timeupdate', () => {
         this.emitStatus(false);
       });
@@ -82,12 +79,14 @@ export class WebAudioPlayer {
         this.isEndedEmitted = false;
         this.emitStatus(false);
         this.updateMediaPlaybackState('playing');
+        this.syncMediaPositionState();
       });
 
       this.audio.addEventListener('pause', () => {
         if (!this.audio?.ended) {
           this.emitStatus(false);
           this.updateMediaPlaybackState('paused');
+          this.syncMediaPositionState();
         }
       });
 
@@ -95,10 +94,7 @@ export class WebAudioPlayer {
         if (this.isEndedEmitted) return;
         this.isEndedEmitted = true;
         this.emitStatus(true);
-        // CRITICAL FOR LOCK-SCREEN AUTOPLAY:
-        // Do NOT set playbackState to 'paused' here. Setting 'paused' tells the mobile OS
-        // to freeze background tab execution before the next track can start!
-        // Immediately notify AudioContext to start next track synchronously
+        // Do NOT set playbackState to 'paused' here — keep active for lockscreen next-track autoplay
         if (this.onSongEnded) {
           this.onSongEnded();
         }
@@ -106,6 +102,12 @@ export class WebAudioPlayer {
 
       this.audio.addEventListener('loadedmetadata', () => {
         this.emitStatus(false);
+        this.syncMediaPositionState();
+      });
+
+      this.audio.addEventListener('seeked', () => {
+        this.emitStatus(false);
+        this.syncMediaPositionState();
       });
 
       this.audio.addEventListener('error', (e) => {
@@ -126,7 +128,7 @@ export class WebAudioPlayer {
       : 0;
 
     const status: WebAudioStatus = {
-      isLoaded: true,
+      isLoaded: Boolean(this.audio.src) && !this.audio.error,
       isPlaying: !this.audio.paused && !this.audio.ended,
       durationMillis: duration,
       positionMillis: position,
@@ -139,6 +141,27 @@ export class WebAudioPlayer {
     this.onStatusUpdate(status);
   }
 
+  private clearPendingSeek() {
+    if (this.pendingSeekTimer) {
+      this.pendingSeekTimer();
+      this.pendingSeekTimer = null;
+    }
+  }
+
+  private isSameAudioSource(uri: string): boolean {
+    if (!this.audio || !uri) return false;
+    const current = this.audio.currentSrc || this.audio.src || '';
+    if (!current) return false;
+    if (current === uri) return true;
+    try {
+      const resolvedNew = new URL(uri, window.location.href).href;
+      const resolvedCur = new URL(current, window.location.href).href;
+      return resolvedNew === resolvedCur;
+    } catch (_) {
+      return current.endsWith(uri);
+    }
+  }
+
   public async loadAndPlay(
     uri: string,
     songInfo?: { id: string; name: string; uri: string },
@@ -148,22 +171,48 @@ export class WebAudioPlayer {
       this.initAudioElement();
     }
     if (!this.audio) throw new Error('HTMLAudioElement not available on this platform');
+    if (!uri) throw new Error('No audio source URI provided');
 
+    this.clearPendingSeek();
     this.isEndedEmitted = false;
     if (songInfo) {
       this.currentSongInfo = songInfo;
     }
 
-    // Reuse persistent audio element: swap source directly
-    const currentSrc = this.audio.src;
-    const isSameSource = currentSrc === uri || (currentSrc && uri && currentSrc.endsWith(uri));
+    const targetSec = initialPositionMs > 0 ? initialPositionMs / 1000 : 0;
+    const isSameSource = this.isSameAudioSource(uri) && !this.audio.error;
 
     if (!isSameSource) {
       this.audio.src = uri;
-      this.audio.currentTime = initialPositionMs > 0 ? initialPositionMs / 1000 : 0;
+      // Call load() BEFORE applying initialPositionMs; otherwise load() resets currentTime back to 0!
+      if (targetSec > 0) {
+        const audioEl = this.audio;
+        const applyTargetTime = () => {
+          try {
+            if (audioEl.readyState >= 1) {
+              const maxPos = isFinite(audioEl.duration) && audioEl.duration > 0.2
+                ? Math.max(0, audioEl.duration - 0.1)
+                : targetSec;
+              audioEl.currentTime = Math.min(targetSec, maxPos);
+            }
+          } catch (_) {}
+        };
+        const onMeta = () => {
+          applyTargetTime();
+          this.clearPendingSeek();
+        };
+        audioEl.addEventListener('loadedmetadata', onMeta, { once: true });
+        audioEl.addEventListener('canplay', onMeta, { once: true });
+        this.pendingSeekTimer = () => {
+          audioEl.removeEventListener('loadedmetadata', onMeta);
+          audioEl.removeEventListener('canplay', onMeta);
+        };
+      }
       this.audio.load();
-    } else if (initialPositionMs > 0) {
-      this.audio.currentTime = initialPositionMs / 1000;
+    } else if (targetSec > 0) {
+      try {
+        this.audio.currentTime = targetSec;
+      } catch (_) {}
     }
 
     try {
@@ -171,13 +220,19 @@ export class WebAudioPlayer {
       if (playPromise !== undefined) {
         await playPromise;
       }
+      if (targetSec > 0 && this.audio.readyState >= 1 && Math.abs(this.audio.currentTime - targetSec) > 1) {
+        try {
+          this.audio.currentTime = targetSec;
+        } catch (_) {}
+      }
       this.updateMediaPlaybackState('playing');
+      this.syncMediaPositionState();
     } catch (err: any) {
       if (err?.name === 'AbortError' || (err?.message && err.message.includes('interrupted'))) {
-        // Safe: user paused or loaded another track before playback finished initializing
+        // Harmless interruption because another play/pause happened quickly
         return;
       }
-      console.warn('[WebAudioPlayer] play() call was rejected or suspended:', err?.message);
+      console.warn('[WebAudioPlayer] play() call rejected:', err?.message);
       throw err;
     }
   }
@@ -187,24 +242,31 @@ export class WebAudioPlayer {
       try {
         this.audio.pause();
         this.updateMediaPlaybackState('paused');
+        this.syncMediaPositionState();
       } catch (_) {}
     }
   }
 
   public async resume(): Promise<void> {
-    if (this.audio) {
-      try {
-        const playPromise = this.audio.play();
-        if (playPromise !== undefined) {
-          await playPromise;
-        }
-        this.updateMediaPlaybackState('playing');
-      } catch (err: any) {
-        if (err?.name === 'AbortError' || (err?.message && err.message.includes('interrupted'))) {
-          return;
-        }
-        console.warn('[WebAudioPlayer] resume() call was rejected:', err?.message);
+    if (!this.audio) {
+      throw new Error('Audio element not initialized');
+    }
+    if (!this.audio.src || this.audio.error) {
+      throw new Error('Audio source missing or errored, requires reload');
+    }
+    try {
+      const playPromise = this.audio.play();
+      if (playPromise !== undefined) {
+        await playPromise;
       }
+      this.updateMediaPlaybackState('playing');
+      this.syncMediaPositionState();
+    } catch (err: any) {
+      if (err?.name === 'AbortError' || (err?.message && err.message.includes('interrupted'))) {
+        return;
+      }
+      console.warn('[WebAudioPlayer] resume() rejected:', err?.message);
+      throw err;
     }
   }
 
@@ -219,15 +281,23 @@ export class WebAudioPlayer {
   public async seek(positionMs: number): Promise<void> {
     if (this.audio) {
       const targetSec = Math.max(0, positionMs / 1000);
-      this.audio.currentTime = targetSec;
+      try {
+        this.audio.currentTime = targetSec;
+      } catch (_) {}
       this.emitStatus(false);
+      this.syncMediaPositionState();
     }
   }
 
   public async unload(): Promise<void> {
+    this.clearPendingSeek();
+    this.currentSongInfo = null;
     if (this.audio) {
-      this.audio.pause();
-      // Keep src intact or reset without destroying element
+      try {
+        this.audio.pause();
+        this.audio.removeAttribute('src');
+        this.audio.load();
+      } catch (_) {}
       this.updateMediaPlaybackState('none');
     }
   }
@@ -251,7 +321,7 @@ export class WebAudioPlayer {
       : 0;
 
     return {
-      isLoaded: true,
+      isLoaded: Boolean(this.audio.src) && !this.audio.error,
       isPlaying: !this.audio.paused && !this.audio.ended,
       durationMillis: duration,
       positionMillis: position,
@@ -325,9 +395,26 @@ export class WebAudioPlayer {
           { src: '/assets/icon.png', sizes: '192x192', type: 'image/png' },
         ],
       });
+      this.syncMediaPositionState();
     } catch (err) {
       console.warn('[WebAudioPlayer] Error updating MediaMetadata:', err);
     }
+  }
+
+  private syncMediaPositionState() {
+    if (typeof navigator === 'undefined' || !('mediaSession' in navigator) || !this.audio) return;
+    if (typeof navigator.mediaSession.setPositionState !== 'function') return;
+    try {
+      const duration = this.audio.duration;
+      const position = this.audio.currentTime;
+      if (isFinite(duration) && duration > 0 && isFinite(position) && position >= 0) {
+        navigator.mediaSession.setPositionState({
+          duration,
+          playbackRate: this.audio.playbackRate || 1,
+          position: Math.min(position, duration),
+        });
+      }
+    } catch (_) {}
   }
 
   private updateMediaPlaybackState(state: 'playing' | 'paused' | 'none') {

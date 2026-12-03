@@ -153,6 +153,8 @@ const styles = StyleSheet.create({
     bottom: 20,
     left: 12,
     right: 12,
+    maxWidth: 540,
+    marginHorizontal: 'auto',
     zIndex: 99999,
     gap: 8,
   },

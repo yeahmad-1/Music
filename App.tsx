@@ -1,5 +1,5 @@
 import 'react-native-gesture-handler';
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { NavigationContainer, DefaultTheme, DarkTheme } from '@react-navigation/native';
 import { createStackNavigator } from '@react-navigation/stack';
 import { PaperProvider, MD3LightTheme, MD3DarkTheme, adaptNavigationTheme } from 'react-native-paper';
@@ -7,10 +7,12 @@ import { AudioProvider } from './src/context/AudioContext';
 import LibraryScreen from './src/screens/LibraryScreen';
 import PlayerScreen from './src/screens/PlayerScreen';
 import SettingsScreen from './src/screens/SettingsScreen';
+import { DownloadStatusBanner } from './src/components/DownloadStatusBanner';
 import { useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { GestureHandlerRootView } from 'react-native-gesture-handler';
 import { keepAliveService } from './src/services/KeepAliveService';
+import { adService } from './src/services/AdService';
 
 const Stack = createStackNavigator();
 
@@ -56,26 +58,33 @@ const { LightTheme: navLightTheme, DarkTheme: navDarkTheme } = adaptNavigationTh
 export default function App() {
   const systemColorScheme = useColorScheme();
   const [isDarkMode, setIsDarkMode] = useState(systemColorScheme === 'dark');
+  const isDarkModeRef = React.useRef(isDarkMode);
+  isDarkModeRef.current = isDarkMode;
 
   useEffect(() => {
     loadTheme();
     keepAliveService.init();
+    // Pre-fetch universal Wheel Ad config from server immediately at app boot
+    adService.getAdConfig(true).catch(() => {});
   }, []);
 
   const loadTheme = async () => {
-    const savedTheme = await AsyncStorage.getItem('theme');
-    if (savedTheme) {
-      setIsDarkMode(savedTheme === 'dark');
-    }
+    try {
+      const savedTheme = await AsyncStorage.getItem('theme');
+      if (savedTheme === 'dark' || savedTheme === 'light') {
+        const nextDark = savedTheme === 'dark';
+        isDarkModeRef.current = nextDark;
+        setIsDarkMode(nextDark);
+      }
+    } catch (_) {}
   };
 
-  const toggleTheme = async () => {
-    setIsDarkMode(prev => {
-      const newMode = !prev;
-      AsyncStorage.setItem('theme', newMode ? 'dark' : 'light');
-      return newMode;
-    });
-  };
+  const toggleTheme = useCallback(() => {
+    const newMode = !isDarkModeRef.current;
+    isDarkModeRef.current = newMode;
+    setIsDarkMode(newMode);
+    AsyncStorage.setItem('theme', newMode ? 'dark' : 'light').catch(() => {});
+  }, []);
 
   const theme = isDarkMode ? customDarkTheme : customLightTheme;
   const navigationTheme = isDarkMode ? navDarkTheme : navLightTheme;
@@ -85,13 +94,13 @@ export default function App() {
       <AudioProvider>
         <PaperProvider theme={theme}>
           <NavigationContainer theme={navigationTheme}>
-            <Stack.Navigator 
+            <Stack.Navigator
               initialRouteName="Library"
               screenOptions={{
                 cardStyle: { flex: 1, height: '100%' },
               }}
             >
-              <Stack.Screen 
+              <Stack.Screen
                 name="Library"
                 component={LibraryScreen}
               />
@@ -118,6 +127,7 @@ export default function App() {
               />
             </Stack.Navigator>
           </NavigationContainer>
+          <DownloadStatusBanner />
         </PaperProvider>
       </AudioProvider>
     </GestureHandlerRootView>

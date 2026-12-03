@@ -1,6 +1,6 @@
 /**
- * Service to resolve audio stream URLs and titles from YouTube links.
- * Backed by yt-dlp + ffmpeg backend with automatic fallback endpoints.
+ * Service to resolve audio stream URLs and titles from YouTube links,
+ * discover backend API endpoints, and build image/audio proxy URLs.
  */
 
 export interface YoutubeAudioResult {
@@ -9,6 +9,9 @@ export interface YoutubeAudioResult {
   directUrl?: string;
   videoId: string;
 }
+
+const EXPO_DEV_PORTS = new Set(['8081', '19000', '19001', '19006']);
+const PRODUCTION_BACKEND_URL = 'https://music-hlq1.onrender.com';
 
 export class YoutubeService {
   /**
@@ -22,27 +25,21 @@ export class YoutubeService {
     if (!url) return null;
     const cleanUrl = url.trim();
 
-    // youtu.be/ID
     const shortMatch = cleanUrl.match(/youtu\.be\/([a-zA-Z0-9_-]{11})/);
     if (shortMatch && shortMatch[1]) return shortMatch[1];
 
-    // watch?v=ID
     const watchMatch = cleanUrl.match(/[?&]v=([a-zA-Z0-9_-]{11})/);
     if (watchMatch && watchMatch[1]) return watchMatch[1];
 
-    // shorts/ID
     const shortsMatch = cleanUrl.match(/shorts\/([a-zA-Z0-9_-]{11})/);
     if (shortsMatch && shortsMatch[1]) return shortsMatch[1];
 
-    // embed/ID
     const embedMatch = cleanUrl.match(/embed\/([a-zA-Z0-9_-]{11})/);
     if (embedMatch && embedMatch[1]) return embedMatch[1];
 
-    // raw 11-char video ID
     const directMatch = cleanUrl.match(/^([a-zA-Z0-9_-]{11})$/);
     if (directMatch && directMatch[1]) return directMatch[1];
 
-    // query param id=ID
     const idParam = cleanUrl.match(/[?&]id=([a-zA-Z0-9_-]{11})/);
     if (idParam && idParam[1]) return idParam[1];
 
@@ -51,46 +48,56 @@ export class YoutubeService {
 
   /**
    * Determine available backend API endpoints with multi-tier fallback.
-   * Works on localhost:8081 (Expo web), localhost:3000 (node server),
-   * Render production deployment, and mobile native apps.
+   * Works on localhost dev (8081/19006 -> 3000), node server on any custom port,
+   * Render / self-hosted HTTPS domains, and mobile native apps.
    */
   static getApiBaseUrls(): string[] {
     const urls: string[] = [];
     if (typeof window !== 'undefined' && window.location) {
-      const port = window.location.port;
+      const port = window.location.port || '';
       const hostname = window.location.hostname;
       const origin = window.location.origin;
 
-      // 1. If currently loaded directly on port 3000 or on Render / custom domain
-      if (port === '3000' || (!port && hostname !== 'localhost' && hostname !== '127.0.0.1')) {
-        urls.push(origin);
-      } else {
-        // 2. Running on Expo dev server (port 8081 or 19006):
-        // Try local node server on port 3000 first
+      // When running under Expo dev server ports, forward API traffic to Express/Node backend on :3000
+      if (port && EXPO_DEV_PORTS.has(port)) {
         urls.push('http://localhost:3000');
-        // If testing on LAN phone, try same host on port 3000
         if (hostname && hostname !== 'localhost' && hostname !== '127.0.0.1') {
           urls.push(`http://${hostname}:3000`);
         }
+      } else if (origin && origin.startsWith('http')) {
+        // Running directly on Node server (any port) or hosted domain (Render / custom)
+        urls.push(origin.replace(/\/$/, ''));
       }
-      // Always include production cloud backend as fallback
-      urls.push('https://music-hlq1.onrender.com');
+
+      // Always keep production cloud backend as fallback
+      urls.push(PRODUCTION_BACKEND_URL);
     } else {
       // Native iOS / Android
+      urls.push(PRODUCTION_BACKEND_URL);
       urls.push('http://localhost:3000');
-      urls.push('https://music-hlq1.onrender.com');
     }
 
-    // Deduplicate preserving order
     return Array.from(new Set(urls.filter(Boolean)));
+  }
+
+  static getPrimaryApiBase(): string {
+    const bases = this.getApiBaseUrls();
+    return bases[0] || PRODUCTION_BACKEND_URL;
+  }
+
+  /**
+   * Generate a backend proxy URL for external image links (bypasses CORS/hotlinking & extracts og:image).
+   */
+  static getImageProxyUrl(rawUrl: string): string {
+    const primary = this.getPrimaryApiBase();
+    return `${primary}/api/proxy-image?url=${encodeURIComponent(rawUrl)}`;
   }
 
   /**
    * Generate an absolute proxy URL for a YouTube video track.
    */
   static getProxyUrl(videoId: string): string {
-    const bases = this.getApiBaseUrls();
-    const primary = bases[0] || 'http://localhost:3000';
+    const primary = this.getPrimaryApiBase();
     return `${primary}/api/proxy-audio?id=${videoId}`;
   }
 
@@ -116,11 +123,10 @@ export class YoutubeService {
 
     let lastError: any = null;
 
-    // Try server endpoints (local node backend, then Render cloud backend)
     for (const base of baseCandidates) {
       try {
         const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 15000);
+        const timeoutId = setTimeout(() => controller.abort(), 20000);
         const res = await fetch(`${base}/api/youtube?url=${encodeURIComponent(fullUrl)}`, {
           signal: controller.signal,
         });
@@ -145,7 +151,7 @@ export class YoutubeService {
 
     throw new Error(
       lastError?.message ||
-      'Could not extract audio from this YouTube video. Please make sure the backend server (port 3000) is running.'
+      'Could not extract audio from this YouTube video. Please make sure the backend server is reachable.'
     );
   }
 }

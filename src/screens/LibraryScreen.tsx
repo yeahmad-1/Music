@@ -4,7 +4,6 @@ import { List, IconButton, Text, Divider, Searchbar, useTheme, SegmentedButtons,
 import * as DocumentPicker from 'expo-document-picker';
 import { useAudio, Song } from '../context/AudioContext';
 import { YoutubeService } from '../services/YoutubeService';
-import { DownloadStatusBanner } from '../components/DownloadStatusBanner';
 
 const LibraryScreen = ({ navigation }: any) => {
   const {
@@ -647,7 +646,7 @@ const LibraryScreen = ({ navigation }: any) => {
             toggleSelection(item.id);
           } else {
             if (currentSong?.id !== item.id) {
-              playSong(item, viewingPlaylistId ? currentDisplayList : undefined);
+              playSong(item, viewingPlaylistId || activeTab === 'favorites' ? currentDisplayList : undefined);
             }
             navigation.navigate('Player');
           }
@@ -1318,9 +1317,6 @@ const LibraryScreen = ({ navigation }: any) => {
           </Dialog.Actions>
         </Dialog>
       </Portal>
-
-      {/* Non-blocking background download banner */}
-      <DownloadStatusBanner />
     </View>
   );
 };

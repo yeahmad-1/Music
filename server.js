@@ -16,14 +16,90 @@ const MIME_TYPES = {
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
   '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'audio/mp4',
+  '.webm': 'audio/webm',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
   '.wav': 'audio/wav',
   '.ttf': 'font/ttf',
   '.woff': 'font/woff',
   '.woff2': 'font/woff2',
 };
+
+const MAX_JSON_BODY_BYTES = 5 * 1024 * 1024;
+let cachedInvidiousInstances = { list: [], fetchedAt: 0 };
+
+function isPrivateOrLocalHost(hostname) {
+  if (!hostname) return true;
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (
+    h === 'localhost' ||
+    h === '0.0.0.0' ||
+    h === '::1' ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal')
+  ) {
+    return true;
+  }
+  const ipv4 = h.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (
+      a === 10 ||
+      a === 127 ||
+      a === 0 ||
+      (a === 169 && b === 254) ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31)
+    ) {
+      return true;
+    }
+  }
+  if (h.startsWith('fe80:') || h.startsWith('fc') || h.startsWith('fd')) {
+    return true;
+  }
+  return false;
+}
+
+async function getHealthyInvidiousInstances() {
+  const defaults = [
+    'https://yt.chocolatemoo53.com',
+    'https://invidious.nerdvpn.de',
+    'https://inv.nadeko.net',
+    'https://invidious.tiekoetter.com',
+  ];
+  const now = Date.now();
+  if (cachedInvidiousInstances.list.length > 0 && now - cachedInvidiousInstances.fetchedAt < 10 * 60 * 1000) {
+    return cachedInvidiousInstances.list;
+  }
+  try {
+    const res = await fetch('https://api.invidious.io/instances.json?sort_by=health', {
+      signal: AbortSignal.timeout(4000),
+      headers: { 'User-Agent': 'OfflineMusicApp/1.0' },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      if (Array.isArray(data)) {
+        const dynamicList = data
+          .filter(entry => Array.isArray(entry) && entry[1] && entry[1].type === 'https' && entry[1].uri)
+          .filter(entry => !entry[1].monitor || !entry[1].monitor.down)
+          .map(entry => String(entry[1].uri).replace(/\/$/, ''));
+        const merged = Array.from(new Set([...dynamicList, ...defaults])).slice(0, 8);
+        if (merged.length > 0) {
+          cachedInvidiousInstances = { list: merged, fetchedAt: now };
+          return merged;
+        }
+      }
+    }
+  } catch (_) {}
+  return defaults;
+}
 
 function extractVideoId(urlStr) {
   if (!urlStr) return null;
@@ -59,6 +135,25 @@ if (!fs.existsSync(CACHE_DIR)) {
     fs.mkdirSync(CACHE_DIR, { recursive: true });
   } catch (_) {}
 }
+
+function cleanupStaleTempFiles() {
+  try {
+    const now = Date.now();
+    const files = fs.readdirSync(CACHE_DIR);
+    for (const f of files) {
+      if (f.startsWith('temp_') || f.endsWith('.part') || f.endsWith('.ytdl') || f.endsWith('.tmp')) {
+        const full = path.join(CACHE_DIR, f);
+        try {
+          const st = fs.statSync(full);
+          if (now - st.mtimeMs > 10 * 60 * 1000) {
+            fs.unlinkSync(full);
+          }
+        } catch (_) {}
+      }
+    }
+  } catch (_) {}
+}
+cleanupStaleTempFiles();
 
 const activeDownloads = new Map();
 
@@ -176,11 +271,12 @@ async function downloadAudioToCache(videoId) {
     const tempPrefix = path.join(CACHE_DIR, `temp_${videoId}_${Date.now()}`);
 
     const cookiesFile = path.join(__dirname, 'cookies.txt');
-    if (process.env.YOUTUBE_COOKIES && !fs.existsSync(cookiesFile)) {
-      try { fs.writeFileSync(cookiesFile, process.env.YOUTUBE_COOKIES.trim(), 'utf8'); } catch (_) {}
+    const envCookies = (process.env.YOUTUBE_COOKIES || '').trim();
+    if (envCookies.length > 20) {
+      try { fs.writeFileSync(cookiesFile, envCookies, 'utf8'); } catch (_) {}
     }
 
-    const baseArgs = [
+    const cleanArgs = [
       '--no-check-certificates',
       '--remote-components', 'ejs:github',
       '--js-runtimes', `node:${process.execPath}`,
@@ -190,12 +286,40 @@ async function downloadAudioToCache(videoId) {
       '--socket-timeout', '20',
     ];
 
-    if (fs.existsSync(cookiesFile) && fs.statSync(cookiesFile).size > 10) {
-      baseArgs.push('--cookies', cookiesFile);
-    }
+    const hasCookies = Boolean(
+      (envCookies.length > 20 || !process.env.RENDER) &&
+      fs.existsSync(cookiesFile) &&
+      fs.statSync(cookiesFile).size > 20
+    );
+    const baseArgs = hasCookies ? [...cleanArgs, '--cookies', cookiesFile] : cleanArgs;
+
+    const cleanupPrefix = (prefix) => {
+      try {
+        const prefixName = path.basename(prefix);
+        for (const f of fs.readdirSync(CACHE_DIR)) {
+          if (f.startsWith(prefixName)) {
+            try { fs.unlinkSync(path.join(CACHE_DIR, f)); } catch (_) {}
+          }
+        }
+      } catch (_) {}
+    };
 
     const finalizeDownloadedFile = async (prefix) => {
-      const files = fs.readdirSync(CACHE_DIR).filter(f => f.startsWith(path.basename(prefix)));
+      const validExt = new Set(['.mp3', '.m4a', '.mp4', '.webm', '.opus', '.ogg', '.wav', '.aac', '.raw']);
+      const prefixName = path.basename(prefix);
+      const files = fs.readdirSync(CACHE_DIR).filter(f => {
+        if (!f.startsWith(prefixName)) return false;
+        const lower = f.toLowerCase();
+        if (lower.endsWith('.part') || lower.endsWith('.ytdl') || lower.endsWith('.tmp')) return false;
+        const ext = path.extname(lower);
+        if (!validExt.has(ext) && !lower.endsWith('.raw')) return false;
+        try {
+          return fs.statSync(path.join(CACHE_DIR, f)).size > 10000;
+        } catch (_) {
+          return false;
+        }
+      });
+
       if (files.length > 0) {
         const generated = path.join(CACHE_DIR, files[0]);
         const ext = path.extname(generated).toLowerCase();
@@ -213,6 +337,7 @@ async function downloadAudioToCache(videoId) {
             ], 30000);
             try { fs.unlinkSync(generated); } catch (_) {}
             if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+              cleanupPrefix(prefix);
               console.log(`[AudioCache] Cached MP3 for ${videoId}`);
               return targetMp3;
             }
@@ -221,202 +346,205 @@ async function downloadAudioToCache(videoId) {
           }
         }
 
-        const targetFile = path.join(CACHE_DIR, `${videoId}${ext}`);
+        const safeExt = ext === '.raw' ? '.m4a' : ext;
+        const targetFile = path.join(CACHE_DIR, `${videoId}${safeExt}`);
         if (fs.existsSync(targetFile)) {
           try { fs.unlinkSync(targetFile); } catch (_) {}
         }
         fs.renameSync(generated, targetFile);
+        cleanupPrefix(prefix);
         return targetFile;
       }
       return null;
     };
 
-    // Strategy 1: Direct stream resolution with remote EJS solver + fast CDN fetch
-    console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
-    let directStreamUrl = null;
-    let isBotChallenged = false;
     try {
-      const getUrlProc = await runProcess(bin, [
-        ...baseArgs,
-        '-f', 'ba/140/251/18/b',
-        '-g',
-        ytUrl
-      ], 15000);
-
-      const candidate = (getUrlProc.stdout || '')
-        .split(/\r?\n/)
-        .map(l => l.trim())
-        .find(l => l.startsWith('http://') || l.startsWith('https://'));
-
-      if (candidate) {
-        directStreamUrl = candidate;
-        console.log(`[AudioCache] Direct CDN stream resolved for ${videoId}!`);
-      }
-    } catch (e) {
-      console.warn(`[AudioCache] Direct stream resolution attempt error: ${e.message}`);
-      if (e.message && (e.message.includes('not a bot') || e.message.includes('Sign in') || e.message.includes('429'))) {
-        isBotChallenged = true;
-      }
-    }
-
-    if (directStreamUrl) {
+      // Strategy 1: Direct stream resolution with remote EJS solver + fast CDN fetch
+      console.log(`[AudioCache] Resolving direct audio stream for ${videoId}...`);
+      let directStreamUrl = null;
+      let isBotChallenged = false;
       try {
-        console.log(`[AudioCache] Fetching direct stream bytes for ${videoId}...`);
-        const streamRes = await fetch(directStreamUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          },
-          signal: AbortSignal.timeout(60000),
-        });
-
-        if (streamRes.ok) {
-          const contentType = streamRes.headers.get('content-type') || '';
-          if (!contentType.includes('text/html')) {
-            const tempFile = `${tempPrefix}.raw`;
-            const arrayBuf = await streamRes.arrayBuffer();
-            if (arrayBuf && arrayBuf.byteLength > 10000) {
-              fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
-
-              if (ffmpegBinary) {
-                try {
-                  await runProcess(ffmpegBinary, [
-                    '-y',
-                    '-i', tempFile,
-                    '-vn',
-                    '-acodec', 'libmp3lame',
-                    '-q:a', '2',
-                    targetMp3
-                  ], 30000);
-                  try { fs.unlinkSync(tempFile); } catch (_) {}
-                  if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
-                    console.log(`[AudioCache] Cached MP3 for ${videoId} (${(fs.statSync(targetMp3).size / 1024 / 1024).toFixed(2)} MB)`);
-                    return targetMp3;
-                  }
-                } catch (convErr) {
-                  console.warn('[AudioCache] ffmpeg conversion warning, saving raw audio:', convErr.message);
-                }
-              }
-
-              const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
-              fs.renameSync(tempFile, m4aTarget);
-              return m4aTarget;
-            }
-          }
-        }
-      } catch (streamErr) {
-        console.warn(`[AudioCache] Direct stream download failed: ${streamErr.message}`);
-      }
-    }
-
-    if (!isBotChallenged) {
-      // Strategy 2: yt-dlp file download with EJS challenge solver
-      console.log(`[AudioCache] Running yt-dlp file downloader for ${videoId}...`);
-      try {
-        await runProcess(bin, [
+        const getUrlProc = await runProcess(bin, [
           ...baseArgs,
           '-f', 'ba/140/251/18/b',
-          '-o', `${tempPrefix}.%(ext)s`,
+          '-g',
           ytUrl
-        ], 35000);
-      } catch (procErr) {
-        console.warn(`[AudioCache] Primary yt-dlp download error: ${procErr.message}`);
-        if (procErr.message && (procErr.message.includes('not a bot') || procErr.message.includes('Sign in'))) {
+        ], 18000);
+
+        const candidate = (getUrlProc.stdout || '')
+          .split(/\r?\n/)
+          .map(l => l.trim())
+          .find(l => l.startsWith('http://') || l.startsWith('https://'));
+
+        if (candidate) {
+          directStreamUrl = candidate;
+          console.log(`[AudioCache] Direct CDN stream resolved for ${videoId}!`);
+        }
+      } catch (e) {
+        console.warn(`[AudioCache] Direct stream resolution attempt error: ${e.message}`);
+        if (e.message && (e.message.includes('not a bot') || e.message.includes('Sign in') || e.message.includes('429'))) {
           isBotChallenged = true;
         }
       }
 
-      let result = await finalizeDownloadedFile(tempPrefix);
-      if (result) return result;
+      if (directStreamUrl) {
+        try {
+          console.log(`[AudioCache] Fetching direct stream bytes for ${videoId}...`);
+          const streamRes = await fetch(directStreamUrl, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(60000),
+          });
+
+          if (streamRes.ok) {
+            const contentType = streamRes.headers.get('content-type') || '';
+            if (!contentType.includes('text/html')) {
+              const tempFile = `${tempPrefix}.raw`;
+              const arrayBuf = await streamRes.arrayBuffer();
+              if (arrayBuf && arrayBuf.byteLength > 10000) {
+                fs.writeFileSync(tempFile, Buffer.from(arrayBuf));
+
+                if (ffmpegBinary) {
+                  try {
+                    await runProcess(ffmpegBinary, [
+                      '-y',
+                      '-i', tempFile,
+                      '-vn',
+                      '-acodec', 'libmp3lame',
+                      '-q:a', '2',
+                      targetMp3
+                    ], 30000);
+                    try { fs.unlinkSync(tempFile); } catch (_) {}
+                    if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+                      console.log(`[AudioCache] Cached MP3 for ${videoId} (${(fs.statSync(targetMp3).size / 1024 / 1024).toFixed(2)} MB)`);
+                      return targetMp3;
+                    }
+                  } catch (convErr) {
+                    console.warn('[AudioCache] ffmpeg conversion warning, saving raw audio:', convErr.message);
+                  }
+                }
+
+                const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
+                fs.renameSync(tempFile, m4aTarget);
+                return m4aTarget;
+              }
+            }
+          }
+        } catch (streamErr) {
+          console.warn(`[AudioCache] Direct stream download failed: ${streamErr.message}`);
+        }
+      }
 
       if (!isBotChallenged) {
-        // Strategy 3: yt-dlp file download with Android client fallback
-        console.log(`[AudioCache] Running yt-dlp fallback (android) for ${videoId}...`);
+        // Strategy 2: yt-dlp file download with EJS challenge solver
+        console.log(`[AudioCache] Running yt-dlp file downloader for ${videoId}...`);
         try {
           await runProcess(bin, [
             ...baseArgs,
-            '--extractor-args', 'youtube:player_client=android',
+            '-f', 'ba/140/251/18/b',
+            '-o', `${tempPrefix}.%(ext)s`,
+            ytUrl
+          ], 35000);
+        } catch (procErr) {
+          console.warn(`[AudioCache] Primary yt-dlp download error: ${procErr.message}`);
+          if (procErr.message && (procErr.message.includes('not a bot') || procErr.message.includes('Sign in'))) {
+            isBotChallenged = true;
+          }
+        }
+
+        let result = await finalizeDownloadedFile(tempPrefix);
+        if (result) return result;
+      }
+
+      // Strategy 3: Cookie-less alternative player clients (always omit stale cookies so mobile clients aren't skipped!)
+      if (!isBotChallenged || hasCookies) {
+        console.log(`[AudioCache] Running yt-dlp cookie-less mobile client fallback for ${videoId}...`);
+        try {
+          await runProcess(bin, [
+            ...cleanArgs,
+            '--extractor-args', 'youtube:player_client=android,tv,android_vr',
             '-f', 'ba/140/251/18/b',
             '-o', `${tempPrefix}.%(ext)s`,
             ytUrl
           ], 25000);
         } catch (fallbackErr) {
-          console.warn(`[AudioCache] Fallback yt-dlp android download error: ${fallbackErr.message}`);
+          console.warn(`[AudioCache] Fallback yt-dlp mobile download error: ${fallbackErr.message}`);
+          if (fallbackErr.message && (fallbackErr.message.includes('not a bot') || fallbackErr.message.includes('Sign in'))) {
+            isBotChallenged = true;
+          }
         }
 
-        result = await finalizeDownloadedFile(tempPrefix);
-        if (result) return result;
+        const mobileResult = await finalizeDownloadedFile(tempPrefix);
+        if (mobileResult) return mobileResult;
       }
-    }
 
-    // Strategy 4: Fast Parallel Invidious Proxy Stream Fallback (Multi-instance failover)
-    console.log(`[AudioCache] Running fast parallel Invidious proxy fallback for ${videoId}...`);
-    const invidiousInstances = [
-      'https://yt.chocolatemoo53.com',
-      'https://invidious.nerdvpn.de',
-      'https://inv.nadeko.net',
-      'https://invidious.private.coffee',
-      'https://invidious.jing.rocks',
-    ];
+      // Strategy 4: Fast Parallel Invidious Proxy Stream Fallback (Dynamic healthy instance failover)
+      console.log(`[AudioCache] Running fast parallel Invidious proxy fallback for ${videoId}...`);
+      const invidiousInstances = await getHealthyInvidiousInstances();
 
-    try {
-      const fetchFromInstance = async (inst) => {
-        const invUrl = `${inst}/latest_version?id=${videoId}&itag=140&local=true`;
-        const invRes = await fetch(invUrl, {
-          headers: {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
-          },
-          signal: AbortSignal.timeout(12000),
-        });
+      try {
+        const fetchFromInstance = async (inst) => {
+          const invUrl = `${inst}/latest_version?id=${videoId}&itag=140&local=true`;
+          const invRes = await fetch(invUrl, {
+            headers: {
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
 
-        if (!invRes.ok) throw new Error(`${inst} returned HTTP ${invRes.status}`);
-        const contentType = invRes.headers.get('content-type') || '';
-        if (contentType.includes('text/html')) throw new Error(`${inst} returned HTML`);
-        const arrayBuf = await invRes.arrayBuffer();
-        if (!arrayBuf || arrayBuf.byteLength < 10000) throw new Error(`${inst} returned too few bytes`);
-        return { buffer: Buffer.from(arrayBuf), instance: inst };
-      };
+          if (!invRes.ok) throw new Error(`${inst} returned HTTP ${invRes.status}`);
+          const contentType = invRes.headers.get('content-type') || '';
+          if (contentType.includes('text/html')) throw new Error(`${inst} returned HTML`);
+          const arrayBuf = await invRes.arrayBuffer();
+          if (!arrayBuf || arrayBuf.byteLength < 10000) throw new Error(`${inst} returned too few bytes`);
+          return { buffer: Buffer.from(arrayBuf), instance: inst };
+        };
 
-      const winner = await Promise.any(invidiousInstances.map(inst => fetchFromInstance(inst)));
-      if (winner && winner.buffer) {
-        console.log(`[AudioCache] Invidious fallback succeeded from ${winner.instance} (${(winner.buffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
-        const tempFile = `${tempPrefix}.invidious.m4a`;
-        fs.writeFileSync(tempFile, winner.buffer);
+        const winner = await Promise.any(invidiousInstances.map(inst => fetchFromInstance(inst)));
+        if (winner && winner.buffer) {
+          console.log(`[AudioCache] Invidious fallback succeeded from ${winner.instance} (${(winner.buffer.byteLength / 1024 / 1024).toFixed(2)} MB)`);
+          const tempFile = `${tempPrefix}.invidious.m4a`;
+          fs.writeFileSync(tempFile, winner.buffer);
 
-        if (ffmpegBinary) {
-          try {
-            await runProcess(ffmpegBinary, [
-              '-y',
-              '-i', tempFile,
-              '-vn',
-              '-acodec', 'libmp3lame',
-              '-q:a', '2',
-              targetMp3
-            ], 30000);
-            try { fs.unlinkSync(tempFile); } catch (_) {}
-            if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
-              console.log(`[AudioCache] Invidious fallback cached MP3 for ${videoId}`);
-              return targetMp3;
-            }
-          } catch (_) {}
+          if (ffmpegBinary) {
+            try {
+              await runProcess(ffmpegBinary, [
+                '-y',
+                '-i', tempFile,
+                '-vn',
+                '-acodec', 'libmp3lame',
+                '-q:a', '2',
+                targetMp3
+              ], 30000);
+              try { fs.unlinkSync(tempFile); } catch (_) {}
+              if (fs.existsSync(targetMp3) && fs.statSync(targetMp3).size > 10000) {
+                console.log(`[AudioCache] Invidious fallback cached MP3 for ${videoId}`);
+                return targetMp3;
+              }
+            } catch (_) {}
+          }
+
+          const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
+          fs.renameSync(tempFile, m4aTarget);
+          console.log(`[AudioCache] Invidious fallback saved m4a for ${videoId}`);
+          return m4aTarget;
         }
-
-        const m4aTarget = path.join(CACHE_DIR, `${videoId}.m4a`);
-        fs.renameSync(tempFile, m4aTarget);
-        console.log(`[AudioCache] Invidious fallback saved m4a for ${videoId}`);
-        return m4aTarget;
+      } catch (invErr) {
+        console.warn(`[AudioCache] All Invidious fallbacks failed:`, invErr.message);
       }
-    } catch (invErr) {
-      console.warn(`[AudioCache] All Invidious fallbacks failed:`, invErr.message);
+
+      const finalCheck = await finalizeDownloadedFile(tempPrefix);
+      if (finalCheck) return finalCheck;
+
+      if (isBotChallenged) {
+        throw new Error('YouTube cloud verification: The cloud server (Render) IP is restricted by YouTube for this track. Run locally (npm start) for unrestricted downloads, or import MP3s directly.');
+      }
+
+      throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
+    } finally {
+      cleanupPrefix(tempPrefix);
     }
-
-    const finalCheck = await finalizeDownloadedFile(tempPrefix);
-    if (finalCheck) return finalCheck;
-
-    if (isBotChallenged) {
-      throw new Error('YouTube cloud verification: The cloud server (Render) IP is restricted by YouTube for this track. You can set YOUTUBE_COOKIES in Render environment variables, or run the app locally (npm start) on your residential connection for unrestricted downloads.');
-    }
-
-    throw new Error('Unable to extract audio from this video. Please verify the YouTube link.');
   })();
 
   activeDownloads.set(videoId, downloadPromise);
@@ -495,6 +623,59 @@ async function resolveYouTubeAudio(videoUrl) {
   };
 }
 
+function readServerSettings() {
+  const SETTINGS_FILE = path.join(__dirname, '.app_settings.json');
+  let settings = {};
+  try {
+    if (fs.existsSync(SETTINGS_FILE)) {
+      const raw = fs.readFileSync(SETTINGS_FILE, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object') {
+        settings = parsed;
+      }
+    }
+  } catch (_) {}
+
+  // Fallback seed from AD_CONFIG_JSON env var if .app_settings.json is absent or lacks wheelAdConfig
+  if (!settings.wheelAdConfig && process.env.AD_CONFIG_JSON) {
+    try {
+      const envCfg = JSON.parse(process.env.AD_CONFIG_JSON);
+      if (envCfg && typeof envCfg === 'object') {
+        settings.wheelAdConfig = envCfg;
+      }
+    } catch (_) {}
+  }
+  return settings;
+}
+
+function writeServerSettings(settings) {
+  const SETTINGS_FILE = path.join(__dirname, '.app_settings.json');
+  fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2), 'utf8');
+}
+
+function extractImageUrlFromHtml(html, baseUrl) {
+  if (!html || typeof html !== 'string') return null;
+  const patterns = [
+    /<meta[^>]+property=["']og:image:secure_url["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image:secure_url["']/i,
+    /<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']/i,
+    /<meta[^>]+(?:name|property)=["']twitter:image["'][^>]+content=["']([^"']+)["']/i,
+    /<meta[^>]+content=["']([^"']+)["'][^>]+(?:name|property)=["']twitter:image["']/i,
+    /<link[^>]+rel=["']image_src["'][^>]+href=["']([^"']+)["']/i,
+  ];
+  for (const re of patterns) {
+    const m = html.match(re);
+    if (m && m[1]) {
+      const decoded = m[1].replace(/&amp;/g, '&').trim();
+      try {
+        return new URL(decoded, baseUrl).toString();
+      } catch (_) {}
+    }
+  }
+  return null;
+}
+
 const server = http.createServer(async (req, res) => {
   // CORS Headers
   res.setHeader('Access-Control-Allow-Origin', '*');
@@ -512,37 +693,79 @@ const server = http.createServer(async (req, res) => {
     return res.end();
   }
 
+  const reqPathname = (req.url || '/').split('?')[0];
+
   // Built-in Healthcheck endpoint for keep-alive pings
-  if (req.url === '/health' || req.url === '/ping') {
-    res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' });
+  if (reqPathname === '/health' || reqPathname === '/ping') {
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; charset=utf-8',
+      'Cache-Control': 'no-store',
+    });
     return res.end('OK');
   }
 
-  // API: Settings Backup & Persistence
-  if (req.url === '/api/settings') {
-    const SETTINGS_FILE = path.join(__dirname, '.app_settings.json');
+  // API: Universal Settings Sync & Persistence
+  if (reqPathname === '/api/settings') {
     if (req.method === 'GET') {
-      try {
-        if (fs.existsSync(SETTINGS_FILE)) {
-          const data = fs.readFileSync(SETTINGS_FILE, 'utf8');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          return res.end(data);
-        }
-      } catch (_) {}
-      res.writeHead(200, { 'Content-Type': 'application/json' });
-      return res.end('{}');
+      const current = readServerSettings();
+      res.writeHead(200, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'no-store, no-cache, must-revalidate',
+      });
+      return res.end(JSON.stringify(current));
     }
     if (req.method === 'POST') {
-      let body = '';
-      req.on('data', chunk => { body += chunk; });
+      const chunks = [];
+      let totalBytes = 0;
+      let aborted = false;
+
+      req.on('data', chunk => {
+        if (aborted) return;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_JSON_BODY_BYTES) {
+          aborted = true;
+          res.writeHead(413, { 'Content-Type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'Payload too large (max 5MB). Please use a smaller image or compress it.' }));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+
       req.on('end', () => {
+        if (aborted) return;
         try {
-          const parsed = JSON.parse(body);
-          fs.writeFileSync(SETTINGS_FILE, JSON.stringify(parsed, null, 2), 'utf8');
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ success: true }));
+          const bodyStr = Buffer.concat(chunks).toString('utf8');
+          const parsed = JSON.parse(bodyStr || '{}');
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
+            return res.end(JSON.stringify({ error: 'Invalid settings JSON object' }));
+          }
+
+          const existing = readServerSettings();
+          const merged = { ...existing, ...parsed };
+          if (parsed.wheelAdConfig && typeof parsed.wheelAdConfig === 'object') {
+            merged.wheelAdConfig = {
+              ...(existing.wheelAdConfig || {}),
+              ...parsed.wheelAdConfig,
+            };
+          }
+          if (parsed.keepAliveConfig && typeof parsed.keepAliveConfig === 'object') {
+            merged.keepAliveConfig = {
+              ...(existing.keepAliveConfig || {}),
+              ...parsed.keepAliveConfig,
+            };
+          }
+          merged.serverSavedAt = Date.now();
+          writeServerSettings(merged);
+
+          res.writeHead(200, {
+            'Content-Type': 'application/json; charset=utf-8',
+            'Cache-Control': 'no-store',
+          });
+          res.end(JSON.stringify({ success: true, settings: merged }));
         } catch (err) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.writeHead(400, { 'Content-Type': 'application/json; charset=utf-8' });
           res.end(JSON.stringify({ error: err.message }));
         }
       });
@@ -550,21 +773,128 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // API: Image Proxy + OpenGraph Meta Resolver for Ad Wheel Compatibility
+  if (reqPathname === '/api/proxy-image') {
+    const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
+    const rawTarget = (reqUrl.searchParams.get('url') || '').trim();
+    if (!rawTarget || (!rawTarget.startsWith('http://') && !rawTarget.startsWith('https://'))) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Invalid or missing image url');
+    }
+
+    let parsedTarget;
+    try {
+      parsedTarget = new URL(rawTarget);
+    } catch (_) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Malformed URL');
+    }
+
+    if (isPrivateOrLocalHost(parsedTarget.hostname)) {
+      res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('Access to private or local hosts is not allowed');
+    }
+
+    const fetchImageBuffer = async (target, refererUrl) => {
+      const upstream = await fetch(target, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(10000),
+        headers: {
+          'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+          'Accept': 'image/avif,image/webp,image/apng,image/*,text/html;q=0.9,*/*;q=0.8',
+          ...(refererUrl ? { Referer: refererUrl } : {}),
+        },
+      });
+      if (upstream.url) {
+        try {
+          const finalHost = new URL(upstream.url).hostname;
+          if (isPrivateOrLocalHost(finalHost)) {
+            throw new Error('Redirect to private host blocked');
+          }
+        } catch (hostErr) {
+          if (hostErr.message === 'Redirect to private host blocked') throw hostErr;
+        }
+      }
+      return upstream;
+    };
+
+    try {
+      let upstream = await fetchImageBuffer(parsedTarget.toString());
+      if (!upstream.ok) {
+        res.writeHead(upstream.status, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`Upstream image error: HTTP ${upstream.status}`);
+      }
+
+      let contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+
+      // If caller pasted an HTML viewer/page link (e.g. ibb.co, promo page), extract og:image
+      if (contentType.includes('text/html') || contentType.includes('application/xhtml')) {
+        const html = (await upstream.text()).slice(0, 1500000);
+        const extractedUrl = extractImageUrlFromHtml(html, upstream.url || parsedTarget.toString());
+        if (!extractedUrl) {
+          res.writeHead(415, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('URL points to a webpage with no preview image metadata');
+        }
+        const extractedParsed = new URL(extractedUrl);
+        if (isPrivateOrLocalHost(extractedParsed.hostname)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end('Extracted image host is restricted');
+        }
+        upstream = await fetchImageBuffer(extractedParsed.toString(), parsedTarget.toString());
+        if (!upstream.ok) {
+          res.writeHead(upstream.status, { 'Content-Type': 'text/plain; charset=utf-8' });
+          return res.end(`Extracted image HTTP ${upstream.status}`);
+        }
+        contentType = (upstream.headers.get('content-type') || '').toLowerCase();
+      }
+
+      if (!contentType.startsWith('image/') && !contentType.includes('octet-stream')) {
+        res.writeHead(415, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end(`Unsupported upstream content-type: ${contentType || 'unknown'}`);
+      }
+
+      const arrayBuf = await upstream.arrayBuffer();
+      if (!arrayBuf || arrayBuf.byteLength === 0) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Empty image response');
+      }
+      if (arrayBuf.byteLength > 8 * 1024 * 1024) {
+        res.writeHead(413, { 'Content-Type': 'text/plain; charset=utf-8' });
+        return res.end('Upstream image exceeds 8MB limit');
+      }
+
+      const outType = contentType.startsWith('image/') ? contentType.split(';')[0] : 'image/png';
+      const headers = {
+        'Content-Type': outType,
+        'Content-Length': arrayBuf.byteLength,
+        'Access-Control-Allow-Origin': '*',
+        'Cross-Origin-Resource-Policy': 'cross-origin',
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'public, max-age=3600',
+      };
+      if (outType.includes('svg')) {
+        headers['Content-Security-Policy'] = "default-src 'none'; style-src 'unsafe-inline'";
+      }
+      res.writeHead(200, headers);
+      return res.end(Buffer.from(arrayBuf));
+    } catch (err) {
+      if (!res.headersSent) {
+        res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end(`Image proxy failed: ${err.message}`);
+      }
+      return;
+    }
+  }
+
   // API: Diagnostics for stream resolution on Cloud Host
-  if (req.url.startsWith('/api/diag')) {
+  if (reqPathname === '/api/diag') {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const videoId = reqUrl.searchParams.get('id') || 'dQw4w9WgXcQ';
     const client = reqUrl.searchParams.get('client') || 'android';
     const mode = reqUrl.searchParams.get('mode');
 
     if (mode === 'invidious') {
-      const invidiousInstances = [
-        'https://yt.chocolatemoo53.com',
-        'https://invidious.nerdvpn.de',
-        'https://inv.nadeko.net',
-        'https://invidious.jing.rocks',
-        'https://invidious.private.coffee',
-      ];
+      const invidiousInstances = await getHealthyInvidiousInstances();
       const results = [];
       for (const inst of invidiousInstances) {
         try {
@@ -622,7 +952,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // API: YouTube Resolver (Node backend, zero CORS issues!)
-  if (req.url.startsWith('/api/youtube')) {
+  if (reqPathname === '/api/youtube') {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const targetUrl = reqUrl.searchParams.get('url');
 
@@ -648,7 +978,7 @@ const server = http.createServer(async (req, res) => {
   }
 
   // API: Audio Stream Proxy (serves cached, accurate MP3 audio with full Range support!)
-  if (req.url.startsWith('/api/proxy-audio')) {
+  if (reqPathname === '/api/proxy-audio') {
     const reqUrl = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
     const videoId = reqUrl.searchParams.get('id') || extractVideoId(reqUrl.searchParams.get('url'));
     const genericStreamUrl = reqUrl.searchParams.get('url');
@@ -684,6 +1014,11 @@ const server = http.createServer(async (req, res) => {
 
     // Generic URL proxy fallback
     try {
+      const parsedAudioUrl = new URL(genericStreamUrl);
+      if (isPrivateOrLocalHost(parsedAudioUrl.hostname)) {
+        res.writeHead(403, { 'Content-Type': 'text/plain' });
+        return res.end('Access to private or local hosts is not allowed');
+      }
       const response = await fetch(genericStreamUrl, {
         headers: {
           'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
@@ -729,8 +1064,12 @@ const server = http.createServer(async (req, res) => {
   }
 
   // Static File Server with SPA routing fallback
-  const safeUrl = (req.url || '/').split('?')[0];
-  let targetPath = path.join(DIST_DIR, safeUrl === '/' ? 'index.html' : safeUrl);
+  const distRoot = path.resolve(DIST_DIR);
+  const relUrl = reqPathname === '/' ? 'index.html' : reqPathname.replace(/^\/+/, '');
+  let targetPath = path.resolve(distRoot, relUrl);
+  if (!targetPath.startsWith(distRoot)) {
+    targetPath = path.join(distRoot, 'index.html');
+  }
 
   fs.stat(targetPath, (err, stats) => {
     if (err || !stats.isFile()) {

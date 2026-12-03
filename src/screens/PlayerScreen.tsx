@@ -1,33 +1,69 @@
 import React, { useEffect, useRef, useState, useCallback } from 'react';
-import { View, StyleSheet, Dimensions, Image, TouchableOpacity, Linking, PanResponder, Platform } from 'react-native';
+import {
+  View,
+  StyleSheet,
+  Image,
+  TouchableOpacity,
+  Linking,
+  PanResponder,
+  Platform,
+  Animated,
+  Easing,
+  useWindowDimensions,
+  ScrollView,
+} from 'react-native';
 import { IconButton, Text, Surface, useTheme } from 'react-native-paper';
 import { useFocusEffect } from '@react-navigation/native';
 import { useAudio, usePlaybackStatus } from '../context/AudioContext';
 import { adService, WheelAdConfig, normalizeTargetUrl } from '../services/AdService';
-import { DownloadStatusBanner } from '../components/DownloadStatusBanner';
+import { YoutubeService } from '../services/YoutubeService';
 
-const { width } = Dimensions.get('window');
+const WEB_SPIN_STYLE_ID = 'offline-music-ad-wheel-spin-keyframes';
+
+function ensureWebSpinStyles() {
+  if (typeof document === 'undefined') return;
+  if (document.getElementById(WEB_SPIN_STYLE_ID)) return;
+  const styleEl = document.createElement('style');
+  styleEl.id = WEB_SPIN_STYLE_ID;
+  styleEl.textContent = `
+    @keyframes offlineMusicAdWheelSpin {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+  `;
+  document.head.appendChild(styleEl);
+}
 
 const PlayerScreen = () => {
-  const { 
+  const {
     currentSong, isPlaying, pauseSong, resumeSong,
     nextSong, previousSong, toggleFavorite,
     isShuffle, toggleShuffle, repeatMode, toggleRepeat,
     seek
   } = useAudio();
   const playbackStatus = usePlaybackStatus();
+  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
 
   const theme = useTheme();
   const [adConfig, setAdConfig] = useState<WheelAdConfig | null>(null);
-  const [imageLoadError, setImageLoadError] = useState(false);
+  // Progressive image loading stage: direct -> backend proxy (CORS/og:image) -> app icon fallback
+  const [imgStage, setImgStage] = useState<'direct' | 'proxy' | 'failed'>('direct');
+
+  // Native smooth continuous wheel spin animation
+  const spinAnim = useRef(new Animated.Value(0)).current;
+  const spinValueRef = useRef(0);
+  const spinLoopRef = useRef<Animated.CompositeAnimation | null>(null);
 
   useEffect(() => {
+    if (Platform.OS === 'web') {
+      ensureWebSpinStyles();
+    }
     adService.getAdConfig().then((cfg) => {
       setAdConfig(cfg);
     });
     const unsubscribe = adService.subscribe((cfg) => {
       setAdConfig(cfg);
-      setImageLoadError(false);
+      setImgStage('direct');
     });
     return () => unsubscribe();
   }, []);
@@ -41,15 +77,70 @@ const PlayerScreen = () => {
   );
 
   useEffect(() => {
-    setImageLoadError(false);
+    setImgStage('direct');
   }, [adConfig?.imageUrl]);
+
+  const shouldSpin = Boolean(
+    isPlaying &&
+    currentSong &&
+    (!adConfig?.enabled || adConfig?.spinEnabled !== false)
+  );
+
+  // Track native spin angle cleanly without snapping back to 0deg on pause
+  useEffect(() => {
+    if (Platform.OS === 'web') return;
+
+    const listenerId = spinAnim.addListener(({ value }) => {
+      spinValueRef.current = value % 1;
+    });
+
+    if (shouldSpin) {
+      const startOffset = spinValueRef.current % 1;
+      spinAnim.setValue(startOffset);
+      spinLoopRef.current = Animated.loop(
+        Animated.timing(spinAnim, {
+          toValue: startOffset + 1,
+          duration: 14000,
+          easing: Easing.linear,
+          useNativeDriver: true,
+        })
+      );
+      spinLoopRef.current.start();
+    } else {
+      if (spinLoopRef.current) {
+        spinLoopRef.current.stop();
+        spinLoopRef.current = null;
+      }
+      spinAnim.stopAnimation((val) => {
+        spinValueRef.current = val % 1;
+      });
+    }
+
+    return () => {
+      spinAnim.removeListener(listenerId);
+      if (spinLoopRef.current) {
+        spinLoopRef.current.stop();
+        spinLoopRef.current = null;
+      }
+    };
+  }, [shouldSpin]);
 
   const handleWheelPress = () => {
     if (adConfig && adConfig.enabled && adConfig.targetUrl) {
       const url = normalizeTargetUrl(adConfig.targetUrl);
-      Linking.openURL(url).catch((err) =>
-        console.warn('Error opening sponsor link:', err)
-      );
+      if (!url) return;
+      if (Platform.OS === 'web' && typeof window !== 'undefined') {
+        const opened = window.open(url, '_blank', 'noopener,noreferrer');
+        if (!opened) {
+          Linking.openURL(url).catch((err) =>
+            console.warn('Error opening sponsor link:', err)
+          );
+        }
+      } else {
+        Linking.openURL(url).catch((err) =>
+          console.warn('Error opening sponsor link:', err)
+        );
+      }
     }
   };
 
@@ -118,15 +209,10 @@ const PlayerScreen = () => {
     };
 
     if (e.stopPropagation) {
-      try {
-        e.stopPropagation();
-      } catch (_) {}
+      try { e.stopPropagation(); } catch (_) {}
     }
-
     if (e.preventDefault) {
-      try {
-        e.preventDefault();
-      } catch (_) {}
+      try { e.preventDefault(); } catch (_) {}
     }
 
     const startX = getClientX(e);
@@ -226,223 +312,354 @@ const PlayerScreen = () => {
 
   if (!currentSong) {
     return (
-      <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
+      <View style={[styles.emptyContainer, { backgroundColor: theme.colors.background }]}>
         <Text variant="headlineSmall" style={{ color: theme.colors.onSurface }}>No song selected</Text>
       </View>
     );
   }
 
+  // Responsive circular wheel sizing so controls fit comfortably on all screens
+  const wheelSize = Math.min(256, Math.max(185, Math.round(Math.min(windowWidth * 0.62, windowHeight * 0.34))));
+  const innerDiscSize = wheelSize - 8;
+  const hasActiveAdImage = Boolean(adConfig?.enabled && adConfig?.imageUrl && imgStage !== 'failed');
+  const resolvedAdUri = hasActiveAdImage
+    ? (imgStage === 'proxy' && adConfig!.imageUrl.startsWith('http')
+        ? YoutubeService.getImageProxyUrl(adConfig!.imageUrl)
+        : adConfig!.imageUrl)
+    : null;
+  const isClickableAd = Boolean(adConfig?.enabled && adConfig?.targetUrl);
+  const imageFit = adConfig?.imageFit === 'contain' ? 'contain' : 'cover';
+
+  const handleImageError = () => {
+    if (imgStage === 'direct' && adConfig?.imageUrl?.startsWith('http')) {
+      setImgStage('proxy');
+    } else {
+      setImgStage('failed');
+    }
+  };
+
+  const nativeRotateInterpolate = spinAnim.interpolate({
+    inputRange: [0, 1],
+    outputRange: ['0deg', '360deg'],
+  });
+
+  const wheelRotationStyle: any = Platform.OS === 'web'
+    ? (adConfig?.enabled && adConfig?.spinEnabled === false
+        ? {}
+        : {
+            animationName: 'offlineMusicAdWheelSpin',
+            animationDuration: '14s',
+            animationTimingFunction: 'linear',
+            animationIterationCount: 'infinite',
+            animationPlayState: shouldSpin ? 'running' : 'paused',
+          })
+    : {
+        transform: [{ rotate: nativeRotateInterpolate }],
+      };
+
+  const WheelDiscContainer = Platform.OS === 'web' ? View : Animated.View;
+
   return (
-    <View style={[styles.container, { backgroundColor: theme.colors.background }]}>
-      <TouchableOpacity
-        activeOpacity={adConfig?.enabled && adConfig?.targetUrl ? 0.85 : 1}
-        onPress={handleWheelPress}
-      >
-        <View style={styles.albumArtContainer}>
-          <Surface style={[styles.surface, {
-            backgroundColor: theme.dark ? '#0F3460' : '#FFF0F3',
-            borderColor: adConfig?.enabled ? theme.colors.secondary : theme.colors.primary,
-            borderWidth: 3,
-            shadowColor: adConfig?.enabled ? theme.colors.secondary : theme.colors.primary,
-            shadowOffset: { width: 0, height: 0 },
-            shadowOpacity: theme.dark ? 0.8 : 0.3,
-            shadowRadius: 20,
-          }]} elevation={5}>
-            {adConfig?.enabled && adConfig?.imageUrl && !imageLoadError ? (
-              <Image
-                source={{ uri: adConfig.imageUrl }}
-                style={{ width: 220, height: 220, borderRadius: 110 }}
-                resizeMode="cover"
-                onError={(err) => {
-                  console.warn('PlayerScreen: Ad image failed to load, falling back to icon:', err);
-                  setImageLoadError(true);
-                }}
-              />
-            ) : (
-              <Image
-                source={require("../../assets/icon.png")}
-                style={{ width: 220, height: 220, borderRadius: 110 }}
-                resizeMode="cover"
-              />
-            )}
-          </Surface>
-        </View>
-      </TouchableOpacity>
-
-      {adConfig?.enabled && (
+    <ScrollView
+      style={{ flex: 1, backgroundColor: theme.colors.background }}
+      contentContainerStyle={styles.scrollContent}
+      showsVerticalScrollIndicator={false}
+    >
+      <View style={styles.innerWrapper}>
+        {/* Revolving Wheel / Album Disc */}
         <TouchableOpacity
+          activeOpacity={isClickableAd ? 0.85 : 1}
+          disabled={!isClickableAd}
           onPress={handleWheelPress}
-          style={{
-            marginTop: -38,
-            marginBottom: 20,
-            paddingHorizontal: 12,
-            paddingVertical: 3,
-            borderRadius: 12,
-            backgroundColor: theme.colors.secondaryContainer,
-            borderWidth: 1,
-            borderColor: theme.colors.secondary,
-          }}
+          style={(Platform.OS === 'web' && isClickableAd ? { cursor: 'pointer' } : undefined) as any}
         >
-          <Text variant="labelSmall" style={{ color: theme.colors.secondary, fontWeight: 'bold', letterSpacing: 1 }}>
-            {adConfig.sponsorName ? `SPONSORED • ${adConfig.sponsorName.toUpperCase()}` : 'SPONSORED'}
-          </Text>
-        </TouchableOpacity>
-      )}
-
-      <View style={styles.infoContainer}>
-        <View style={{ flex: 1 }}>
-          <Text variant="headlineMedium" numberOfLines={1} ellipsizeMode="tail" style={[styles.songName, { color: theme.colors.onSurface }]}>{currentSong.name}</Text>
-          <Text variant="labelLarge" style={{ color: theme.colors.secondary, textAlign: 'center', marginTop: 5, fontWeight: 'bold' }}>
-            {theme.dark ? 'NIGHT DRIVE' : 'DAWN MELODY'}
-          </Text>
-        </View>
-        <IconButton
-          icon={currentSong.isFavorite ? 'heart' : 'heart-outline'}
-          iconColor={currentSong.isFavorite ? theme.colors.primary : theme.colors.onSurface}
-          onPress={() => toggleFavorite(currentSong.id)}
-        />
-      </View>
-
-      <View style={styles.progressContainer}>
-        <View
-          ref={sliderViewRef}
-          style={[
-            styles.sliderTouchArea,
-            (Platform.OS === 'web'
-              ? { cursor: 'pointer', touchAction: 'none', userSelect: 'none' }
-              : {}) as any,
-          ]}
-          onLayout={(e) => {
-            const w = e.nativeEvent.layout.width;
-            sliderWidthRef.current = w;
-            if (sliderViewRef.current && (sliderViewRef.current as any).measure) {
-              (sliderViewRef.current as any).measure((x: number, y: number, width: number, height: number, pageX: number) => {
-                if (pageX !== undefined) sliderPageXRef.current = pageX;
-                if (width) sliderWidthRef.current = width;
-              });
-            }
-          }}
-          {...(Platform.OS !== 'web' ? panResponder.panHandlers : {})}
-          {...(Platform.OS === 'web' ? { onPointerDown: handlePointerDown } : ({} as any))}
-        >
-          {/* Background Track */}
-          <View
-            pointerEvents="none"
-            style={[styles.sliderTrack, { backgroundColor: theme.dark ? '#333A4D' : '#E0E0E0' }]}
+          <Surface
+            style={[
+              styles.surface,
+              {
+                width: wheelSize,
+                height: wheelSize,
+                borderRadius: wheelSize / 2,
+                backgroundColor: theme.dark ? '#0F3460' : '#FFF0F3',
+                borderColor: adConfig?.enabled ? theme.colors.secondary : theme.colors.primary,
+                borderWidth: 3.5,
+                shadowColor: adConfig?.enabled ? theme.colors.secondary : theme.colors.primary,
+                shadowOffset: { width: 0, height: 0 },
+                shadowOpacity: theme.dark ? 0.75 : 0.3,
+                shadowRadius: 18,
+              },
+            ]}
+            elevation={5}
           >
-            {/* Active Progress Fill */}
+            <WheelDiscContainer
+              style={[
+                {
+                  width: innerDiscSize,
+                  height: innerDiscSize,
+                  borderRadius: innerDiscSize / 2,
+                  overflow: 'hidden',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  backgroundColor: adConfig?.enabled && imageFit === 'contain'
+                    ? (theme.dark ? '#111827' : '#FFFFFF')
+                    : 'transparent',
+                },
+                wheelRotationStyle,
+              ]}
+            >
+              {resolvedAdUri ? (
+                Platform.OS === 'web' ? (
+                  <img
+                    src={resolvedAdUri}
+                    alt={adConfig?.sponsorName || 'Sponsored Ad'}
+                    referrerPolicy="no-referrer"
+                    onError={handleImageError}
+                    draggable={false}
+                    style={{
+                      width: '100%',
+                      height: '100%',
+                      objectFit: imageFit,
+                      borderRadius: '50%',
+                      display: 'block',
+                      userSelect: 'none',
+                      pointerEvents: 'none',
+                    }}
+                  />
+                ) : (
+                  <Image
+                    source={{ uri: resolvedAdUri }}
+                    style={{
+                      width: innerDiscSize,
+                      height: innerDiscSize,
+                      borderRadius: innerDiscSize / 2,
+                    }}
+                    resizeMode={imageFit}
+                    onError={handleImageError}
+                  />
+                )
+              ) : (
+                <Image
+                  source={require('../../assets/icon.png')}
+                  style={{
+                    width: innerDiscSize,
+                    height: innerDiscSize,
+                    borderRadius: innerDiscSize / 2,
+                  }}
+                  resizeMode="cover"
+                />
+              )}
+            </WheelDiscContainer>
+          </Surface>
+        </TouchableOpacity>
+
+        {/* Clean Sponsored Pill Badge placed below wheel without overlap */}
+        {adConfig?.enabled ? (
+          <TouchableOpacity
+            onPress={handleWheelPress}
+            disabled={!isClickableAd}
+            activeOpacity={isClickableAd ? 0.75 : 1}
+            style={[
+              styles.sponsorBadge,
+              {
+                backgroundColor: theme.colors.secondaryContainer,
+                borderColor: theme.colors.secondary,
+              },
+              (Platform.OS === 'web' && isClickableAd ? { cursor: 'pointer' } : undefined) as any,
+            ]}
+          >
+            <Text
+              variant="labelSmall"
+              style={{
+                color: theme.colors.secondary,
+                fontWeight: 'bold',
+                letterSpacing: 1,
+              }}
+            >
+              {adConfig.sponsorName
+                ? `SPONSORED • ${adConfig.sponsorName.toUpperCase()}${isClickableAd ? ' ↗' : ''}`
+                : `SPONSORED${isClickableAd ? ' ↗' : ''}`}
+            </Text>
+          </TouchableOpacity>
+        ) : (
+          <View style={{ height: 18 }} />
+        )}
+
+        <View style={styles.infoContainer}>
+          <View style={{ flex: 1 }}>
+            <Text
+              variant="headlineMedium"
+              numberOfLines={2}
+              ellipsizeMode="tail"
+              style={[styles.songName, { color: theme.colors.onSurface }]}
+            >
+              {currentSong.name}
+            </Text>
+            <Text
+              variant="labelLarge"
+              style={{
+                color: theme.colors.secondary,
+                textAlign: 'center',
+                marginTop: 5,
+                fontWeight: 'bold',
+              }}
+            >
+              {theme.dark ? 'NIGHT DRIVE' : 'DAWN MELODY'}
+            </Text>
+          </View>
+          <IconButton
+            icon={currentSong.isFavorite ? 'heart' : 'heart-outline'}
+            iconColor={currentSong.isFavorite ? theme.colors.primary : theme.colors.onSurface}
+            onPress={() => toggleFavorite(currentSong.id)}
+          />
+        </View>
+
+        <View style={styles.progressContainer}>
+          <View
+            ref={sliderViewRef}
+            style={[
+              styles.sliderTouchArea,
+              (Platform.OS === 'web'
+                ? { cursor: 'pointer', touchAction: 'none', userSelect: 'none' }
+                : {}) as any,
+            ]}
+            onLayout={(e) => {
+              const w = e.nativeEvent.layout.width;
+              sliderWidthRef.current = w;
+              if (sliderViewRef.current && (sliderViewRef.current as any).measure) {
+                (sliderViewRef.current as any).measure((x: number, y: number, width: number, height: number, pageX: number) => {
+                  if (pageX !== undefined) sliderPageXRef.current = pageX;
+                  if (width) sliderWidthRef.current = width;
+                });
+              }
+            }}
+            {...(Platform.OS !== 'web' ? panResponder.panHandlers : {})}
+            {...(Platform.OS === 'web' ? { onPointerDown: handlePointerDown } : ({} as any))}
+          >
+            <View
+              pointerEvents="none"
+              style={[styles.sliderTrack, { backgroundColor: theme.dark ? '#333A4D' : '#E0E0E0' }]}
+            >
+              <View
+                pointerEvents="none"
+                style={[
+                  styles.sliderFill,
+                  {
+                    width: `${progressRatio * 100}%`,
+                    backgroundColor: theme.colors.primary,
+                  },
+                ]}
+              />
+            </View>
+
             <View
               pointerEvents="none"
               style={[
-                styles.sliderFill,
+                styles.sliderThumb,
                 {
-                  width: `${progressRatio * 100}%`,
+                  left: `${progressRatio * 100}%`,
                   backgroundColor: theme.colors.primary,
+                  borderColor: '#FFFFFF',
+                  transform: [
+                    { translateX: -10 },
+                    { scale: isScrubbing ? 1.25 : 1 }
+                  ],
                 },
               ]}
             />
           </View>
 
-          {/* Draggable Thumb */}
-          <View
-            pointerEvents="none"
-            style={[
-              styles.sliderThumb,
-              {
-                left: `${progressRatio * 100}%`,
-                backgroundColor: theme.colors.primary,
-                borderColor: '#FFFFFF',
-                transform: [
-                  { translateX: -10 },
-                  { scale: isScrubbing ? 1.25 : 1 }
-                ],
-              },
-            ]}
-          />
+          <View style={styles.timeContainer}>
+            <Text
+              variant="labelSmall"
+              style={{
+                color: isScrubbing ? theme.colors.primary : theme.colors.onSurfaceVariant,
+                fontWeight: isScrubbing ? 'bold' : 'normal',
+              }}
+            >
+              {formatTime(currentPositionMillis)}
+            </Text>
+            <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
+              {formatTime(durationMillis)}
+            </Text>
+          </View>
         </View>
 
-        <View style={styles.timeContainer}>
-          <Text
-            variant="labelSmall"
-            style={{
-              color: isScrubbing ? theme.colors.primary : theme.colors.onSurfaceVariant,
-              fontWeight: isScrubbing ? 'bold' : 'normal',
-            }}
-          >
-            {formatTime(currentPositionMillis)}
-          </Text>
-          <Text variant="labelSmall" style={{ color: theme.colors.onSurfaceVariant }}>
-            {formatTime(durationMillis)}
-          </Text>
-        </View>
-      </View>
-
-      <View style={styles.utilityControls}>
-        <IconButton
-          icon={isShuffle ? 'shuffle-variant' : 'shuffle-disabled'}
-          iconColor={isShuffle ? theme.colors.secondary : theme.colors.onSurfaceVariant}
-          onPress={toggleShuffle}
-        />
-        <IconButton
-          icon={repeatMode === 'one' ? 'repeat-once' : repeatMode === 'all' ? 'repeat' : 'repeat-off'}
-          iconColor={repeatMode !== 'none' ? theme.colors.secondary : theme.colors.onSurfaceVariant}
-          onPress={toggleRepeat}
-        />
-      </View>
-
-      <View style={styles.controls}>
-        <IconButton
-          icon="skip-backward-outline"
-          size={36}
-          iconColor={theme.colors.onSurface}
-          onPress={previousSong}
-        />
-        <Surface style={[styles.playButtonSurface, { backgroundColor: theme.colors.primary }]} elevation={5}>   
+        <View style={styles.utilityControls}>
           <IconButton
-            icon={isPlaying ? 'pause' : 'play'}
-            size={56}
-            iconColor="#FFFFFF"
-            onPress={isPlaying ? pauseSong : resumeSong}
+            icon={isShuffle ? 'shuffle-variant' : 'shuffle-disabled'}
+            iconColor={isShuffle ? theme.colors.secondary : theme.colors.onSurfaceVariant}
+            onPress={toggleShuffle}
           />
-        </Surface>
-        <IconButton
-          icon="skip-forward-outline"
-          size={36}
-          iconColor={theme.colors.onSurface}
-          onPress={nextSong}
-        />
-      </View>
+          <IconButton
+            icon={repeatMode === 'one' ? 'repeat-once' : repeatMode === 'all' ? 'repeat' : 'repeat-off'}
+            iconColor={repeatMode !== 'none' ? theme.colors.secondary : theme.colors.onSurfaceVariant}
+            onPress={toggleRepeat}
+          />
+        </View>
 
-      <DownloadStatusBanner />
-    </View>
+        <View style={styles.controls}>
+          <IconButton
+            icon="skip-backward-outline"
+            size={36}
+            iconColor={theme.colors.onSurface}
+            onPress={previousSong}
+          />
+          <Surface style={[styles.playButtonSurface, { backgroundColor: theme.colors.primary }]} elevation={5}>
+            <IconButton
+              icon={isPlaying ? 'pause' : 'play'}
+              size={52}
+              iconColor="#FFFFFF"
+              onPress={isPlaying ? pauseSong : resumeSong}
+            />
+          </Surface>
+          <IconButton
+            icon="skip-forward-outline"
+            size={36}
+            iconColor={theme.colors.onSurface}
+            onPress={nextSong}
+          />
+        </View>
+      </View>
+    </ScrollView>
   );
 };
 
 const styles = StyleSheet.create({
-  container: {
+  emptyContainer: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
     padding: 30,
   },
-  albumArtContainer: {
-    marginBottom: 50,
+  scrollContent: {
+    flexGrow: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    paddingVertical: 24,
+    paddingHorizontal: 24,
+  },
+  innerWrapper: {
+    width: '100%',
+    maxWidth: 480,
+    alignItems: 'center',
   },
   surface: {
-    width: 280,
-    height: 280,
-    borderRadius: 140,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
   },
-  albumArtPlaceholder: {
-    margin: 0,
+  sponsorBadge: {
+    marginTop: 14,
+    marginBottom: 18,
+    paddingHorizontal: 14,
+    paddingVertical: 5,
+    borderRadius: 16,
+    borderWidth: 1,
   },
   infoContainer: {
     flexDirection: 'row',
     alignItems: 'center',
-    marginBottom: 40,
+    marginBottom: 28,
     width: '100%',
   },
   songName: {
@@ -452,7 +669,7 @@ const styles = StyleSheet.create({
   },
   progressContainer: {
     width: '100%',
-    marginBottom: 40,
+    marginBottom: 24,
   },
   sliderTouchArea: {
     height: 36,
@@ -485,13 +702,13 @@ const styles = StyleSheet.create({
   timeContainer: {
     flexDirection: 'row',
     justifyContent: 'space-between',
-    marginTop: 12,
+    marginTop: 10,
   },
   utilityControls: {
     flexDirection: 'row',
     justifyContent: 'space-evenly',
     width: '100%',
-    marginBottom: 30,
+    marginBottom: 20,
   },
   controls: {
     flexDirection: 'row',
@@ -501,12 +718,8 @@ const styles = StyleSheet.create({
   },
   playButtonSurface: {
     borderRadius: 40,
-    marginHorizontal: 40,
+    marginHorizontal: 36,
   }
 });
 
 export default PlayerScreen;
-
-
-
-
